@@ -223,6 +223,17 @@ impl Decimal {
         }
         let neg_exp = exp < 0;
         let mut e = exp.unsigned_abs();
+        if neg_exp && base.v != 0 {
+            // 负指数：若 |base|^e 明显超过十进制精度上限（> 1e18），其倒数 < 1e-18，
+            // 最终 5 位小数结果必为 0；提前返回 ZERO，避免大指数先溢出/空转。
+            let abs_f = base.to_f64().abs();
+            if abs_f > 1.0 {
+                let log10_abs = abs_f.log10();
+                if log10_abs > 0.0 && log10_abs * (e as f64) > MAX_SCALE as f64 {
+                    return Ok(Decimal::ZERO);
+                }
+            }
+        }
         let mut result = Decimal::ONE;
         while e > 0 {
             if e & 1 == 1 {
@@ -420,6 +431,28 @@ mod tests {
         assert_eq!(Decimal::pow_int(Decimal::ZERO, 0).unwrap(), Decimal::ONE);
         assert_eq!(Decimal::pow_int(Decimal::ZERO, -1), Err(DecimalError::Domain));
         assert!(Decimal::pow_int(d("9999999999"), 99).is_err());
+    }
+
+    #[test]
+    fn negative_exponent_underflow_is_zero() {
+        // 负指数下溢到 0（不是溢出错误）
+        assert_eq!(Decimal::pow_int(d("2"), -9999999).unwrap(), Decimal::ZERO);
+        assert_eq!(Decimal::pow_int(d("2"), -1000).unwrap(), Decimal::ZERO);
+        assert_eq!(Decimal::pow_int(d("-2"), -9999999).unwrap(), Decimal::ZERO);
+        assert_eq!(
+            Decimal::pow_int(d("2"), -9999999).unwrap().finalize().unwrap(),
+            Decimal::ZERO
+        );
+        // 正常负指数结果不受影响
+        assert_eq!(fmt(Decimal::pow_int(d("2"), -1).unwrap().finalize().unwrap()), "0.5");
+        assert_eq!(fmt(Decimal::pow_int(d("-2"), -3).unwrap().finalize().unwrap()), "-0.125");
+        assert_eq!(
+            fmt(Decimal::pow_int(d("2"), -10).unwrap().finalize().unwrap()),
+            "0.00098"
+        );
+        // 0 的负指数仍是错误；0.5^大正指数仍按原逻辑下溢到 0
+        assert_eq!(Decimal::pow_int(Decimal::ZERO, -1), Err(DecimalError::Domain));
+        assert_eq!(Decimal::pow_int(d("0.5"), 99999999).unwrap(), Decimal::ZERO);
     }
 
     #[test]

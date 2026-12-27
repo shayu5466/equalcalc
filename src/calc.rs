@@ -569,6 +569,16 @@ mod tests {
     }
 
     #[test]
+    fn negative_exponent_underflow() {
+        assert_eq!(evaluate_str("2^-9999999").unwrap().as_str(), "0");
+        assert_eq!(evaluate_str("2^-1000").unwrap().as_str(), "0");
+        assert_eq!(evaluate_str("0.5^99999999").unwrap().as_str(), "0");
+        assert_eq!(evaluate_str("2^-1").unwrap().as_str(), "0.5");
+        assert!(evaluate_str("0^-1").is_err());
+        assert!(evaluate_str("0^-9999999").is_err());
+    }
+
+    #[test]
     fn length_and_depth_limits() {
         let long: String = std::iter::repeat('1').take(129).collect();
         assert_eq!(evaluate_str(&long), Err(CalcError::TooLong));

@@ -126,16 +126,16 @@ cargo build --release
 
 - 托盘图标运行时用 GDI 32bpp 位图绘制（蓝色渐变圆角方块 + 白色 `=`）并 `CreateIconIndirect`，无需外部 ico 资源；`Shell_NotifyIconW(NIM_ADD)` 添加，`TaskbarCreated` 消息在 Explorer 重启后自动恢复。
 - 单实例：命名互斥量 `Local\EqualCalc.SingleInstance`，已存在则直接退出（不影响运行中的实例）。
-- 托盘菜单弹出时宿主的隐藏消息窗口会临时移动到屏幕外并短暂显示以取得前台权限，菜单关闭后立即隐藏（否则在部分系统上菜单无法接收点击/ESC）。
+- 宿主消息窗口创建时即位于屏幕外（`(-32000,-32000)`，2×2 大小，`WS_POPUP + WS_EX_TOOLWINDOW`）并默认隐藏；托盘菜单弹出时会临时附加到当前前台线程的输入队列、调用 `ShowWindow(SW_SHOWNOACTIVATE)` + `SetForegroundWindow` 短暂显示它以取得前台权限（不移动窗口），菜单关闭后立即 `SW_HIDE`（否则在部分系统上菜单无法接收点击/ESC）。
 
 ### 9. 隐私与资源
 
 - 不写日志文件、不联网、不修改系统设置；唯一可能的注册表写入是用户点击托盘“开机自启”时的 `HKCU\...\Run\EqualCalc`。
 - 键盘/鼠标钩子回调保持极快：不分配堆内存、不做文件/网络/绘制/插入；计算与气泡显示通过 `PostMessage` 交给主线程消息循环执行。钩子内仅做 O(1) 状态更新、ToUnicodeEx（`wFlags=0x4` 不改变死键状态）、以及 IME 布局下的有界 `SendMessageTimeout` 查询。
 - 实测（本机 Windows 11 22631，x64，release 构建）：
-  - 空闲（仅托盘+钩子，未弹过气泡）：CPU 10s 采样 **0.000%**；WorkingSet 8.0 MB，Private Bytes 1.6 MB，Private WorkingSet 1.1 MB，句柄 140，GDI 7，USER 9。
-  - 弹过气泡/加载 D2D/DWrite 后：Private Bytes 6.7 MB，WorkingSet 16.3 MB（大块为 d2d1/dwrite 共享 DLL 映射；私有工作集远低于 15MB 目标），句柄 215，GDI 11，USER 9。
-  - 压力：连续 100 次“弹气泡 → Esc 关闭”，GDI 11→11、句柄 215→215、Private Bytes 变化 -8KB（无增长）；正常退出后进程消失，无残留。
+  - 空闲（仅托盘+钩子，未弹过气泡）：CPU 10s 采样 **0.000%**；WorkingSet 8.0 MB，Private Bytes 1.6 MB，Private WorkingSet 1.1 MB，句柄约 160（独立复测 160，早期本机 140，随系统环境略有差异，量级约 160），GDI 7，USER 9。
+  - 弹过气泡/加载 D2D/DWrite 后：Private Bytes 6.7 MB，WorkingSet 16.3 MB（大块为 d2d1/dwrite 共享 DLL 映射；私有工作集远低于 15MB 目标），句柄约 220（独立复测 220，早期本机 215，随系统环境略有差异，量级约 220），GDI 11，USER 9。
+  - 压力：连续 100 次“弹气泡 → Esc 关闭”，GDI 11→11、句柄 220→220（同环境压力前后无增长；量级随系统环境略有差异，约 220）、Private Bytes 变化 -8KB（无增长）；正常退出后进程消失，无残留。
 
 ## 项目结构
 
