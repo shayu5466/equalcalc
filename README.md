@@ -1,5 +1,237 @@
 # [工具]等号计算
 
-> Windows 全局算式气泡工具（Rust 原生，输入 = 后弹出结果，空格或点击插入）。
+> Windows 全局算式气泡工具（纯 Rust + Win32 原生，无 Tauri / WebView / Electron）：在任意应用里输入 `=` 自动向左回溯算式并弹出结果气泡，按空格或点击气泡把结果插到 `=` 后面。
 
-开发中，等待首版实现。
+![深色气泡](docs/screenshots/bubble-dark.png)
+![浅色气泡](docs/screenshots/bubble-light.png)
+![错误气泡](docs/screenshots/bubble-error.png)
+![超长省略](docs/screenshots/bubble-long.png)
+
+## 基本信息
+
+- **类别**：[工具]
+- **平台**：Windows 10 / 11 x64（Per-Monitor V2 DPI 感知）
+- **语言**：Rust（edition 2021），原生 Win32 API + Direct2D / DirectWrite；无 WebView / 重型 GUI 框架
+- **依赖**：`windows`（Win32 API）、`windows-numerics`（D2D 向量类型，随 `windows` 一起的轻量纯数学 crate）；十进制运算为自研定长 `i128` 实现，未引入第三方大数/十进制库
+- **状态**：首版完成，已单测 + 实机冒烟（2026-12-28）
+- **产物**：单 exe，`target/release/equalcalc.exe`（约 182 KB，无外部资源文件；运行时使用系统自带 d2d1.dll / dwrite.dll）
+
+## 快速使用
+
+```powershell
+# 构建
+cargo build --release
+
+# 运行（正常监听）
+.\target\release\equalcalc.exe
+
+# 开发/截图验收：立即弹出示例气泡（success 默认 / error / long 超长省略）
+.\target\release\equalcalc.exe --demo
+.\target\release\equalcalc.exe --demo=error
+.\target\release\equalcalc.exe --demo=long
+```
+
+使用流程：
+
+1. 启动后常驻系统托盘（无主窗口、无任务栏按钮），单实例运行；重复启动会直接退出。
+2. 在记事本、输入框、聊天窗口等任意可输入文本的位置输入算式并以 `=` 结束，例如 `3*4=`。
+3. 气泡显示结果 `12`；按 **空格** 或 **鼠标左键点击气泡**，结果追加到 `=` 后：`3*4=12`。
+4. 错误气泡（如 `1/0=`）只显示原因，按空格/点击仅关闭，不插入内容。
+
+### 托盘菜单
+
+右键（或左键）托盘图标：
+
+| 菜单项 | 行为 |
+|---|---|
+| 暂停监听 / 恢复监听 | 暂停时卸载键盘/鼠标/前台事件钩子并关闭气泡；恢复时重新安装。不会退出进程 |
+| 开机自启 | 勾选状态读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `EqualCalc` 值；**仅用户点击时**才写入/删除，不主动修改注册表 |
+| 退出 | 卸载钩子、删除托盘图标、释放 GDI/D2D 资源、关闭互斥量并退出，不残留进程 |
+
+## 行为说明
+
+### 1. 触发与回溯
+
+- 全局低层键盘钩子（`WH_KEYBOARD_LL`）检测到字符 `=` 时触发；`=` 本身始终透传给目标应用。
+- 忽略 `Ctrl/Alt/Win` 组合键；忽略 `LLKHF_INJECTED` 注入事件（`--allow-injected` 仅用于自动化冒烟，见下）。
+- 从 `=` 左侧回溯连续字符：`0-9 . + - * / ( ) % ^`、`**`、`×`、`x`、空格/制表符（解析前忽略）；其他字符（包括字母、换行等）作为边界停止回溯。
+  - `abc3*4=` → 回溯到 `3*4` → `12`；`foo(1+2)=` → `(1+2)` → `3`；`3 * 4 =` → `12`。
+  - `x` 只有两侧（忽略空白后）都是操作数（数字、`)`、`%`）时才当乘号，否则作为边界：`2x3=`=6、`box3*4=`=12；`x` 两侧不完整（如 `2x=`）不弹气泡。
+  - `×`（U+00D7）始终当乘号。
+- 空回溯（如单独 `=`, `abc=`）不弹任何气泡。
+
+### 2. 语法、优先级与错误
+
+- 支持：四则运算、括号（最多 32 层嵌套）、一元正负号（`-5=`、`2*-3=`）、幂 `^` / `**`（含小数指数 `2^0.5=`、负指数 `2^-1=`）、后缀百分号 `%`（`50%=`=0.5，`100*50%=`=50）。
+- 优先级：括号 > 幂（右结合）> 百分号后缀 > 乘除 > 加减；`2^3%=` 按 `(2^3)%` 计算。
+- 不支持：隐式乘法（`2(3+4)=` 报错）、函数、科学计数法输入（`1e5` 视为未知字符/边界）。
+- 非法情况均显示错误气泡（不插入、不崩溃）：括号不匹配、除零、尾随/连续运算符、空括号、`%%`、`%` 位置错误、负数底数的小数指数、0 的负数次幂、结果超过 `|x| ≤ 1e15`、输入超长（128 字符）、括号嵌套超过 32 层。
+- 错误文案（简短中文）：`除数不能为 0`、`括号不匹配`、`表达式不完整`、`表达式过长`、`结果超出范围`、`无法计算`。
+
+### 3. 精度与格式
+
+- 普通四则、百分号、整数幂：自研定长十进制（`i128` 尾数 + 最多 18 位小数，检查溢出），避免二进制浮点误差：`0.1+0.2=` → `0.3`。
+- 小数指数：双精度 `powf` 计算后转十进制，统一按最终规则舍入；`2^0.5=` → `1.41421`。
+- 结果最多 5 位小数，**四舍五入（round half away from zero）**，去尾随 0 与多余小数点，`-0` 显示 `0`，`12.00000` 显示 `12`。
+- 限制：表达式长度 ≤ 128 字符；括号嵌套 ≤ 32；结果绝对值 ≤ `1e15`；`9999999999^99=` 等立即返回 `结果超出范围`，不卡死。
+
+### 4. 输入跟踪状态机（定长 128 字符缓冲，不保存历史）
+
+| 输入/事件 | 缓冲与气泡行为 |
+|---|---|
+| 可打印字符 | 追加到缓冲；`=` 触发回溯求值（不把 `=` 存入缓冲） |
+| 退格 | 删除缓冲末字符 |
+| 方向键、Home/End、PgUp/PgDn、Delete、Insert、Enter、Tab（气泡激活时）、Esc、Ctrl/Alt/Win、鼠标点击、前台窗口切换、失焦 | 清空缓冲并关闭气泡；按键正常放行 |
+| 气泡激活期间按空格 | 吞掉空格（连同 keyup）：成功 → 插入结果并关闭；错误 → 只关闭；均清空缓冲 |
+| 气泡激活期间左键点击气泡 | 成功 → 插入并关闭；错误 → 只关闭；不抢目标窗口焦点；均清空缓冲 |
+| 气泡激活期间按其他键 | 关闭气泡、清空缓冲、按键正常放行（字母/数字作为新输入继续跟踪） |
+| 鼠标点击气泡外 | 关闭气泡并清空缓冲，点击正常传递给目标应用 |
+| 气泡显示约 10 秒超时 | 自动关闭，不插入，清空缓冲 |
+| 连续两个 `=` | 第二个 `=` 关闭旧气泡并清空缓冲，不再弹新气泡，正常透传 |
+| 缓冲超过 128 字符 | 丢弃最旧字符；若最终表达式仍触及被截断的起点则报 `表达式过长` |
+
+### 5. 气泡窗口与视觉
+
+- Win32 分层窗口（`WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`），`WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，点击不抢焦点；阴影区域 `WM_NCHITTEST` 返回 `HTTRANSPARENT` 可穿透。
+- Direct2D + DirectWrite 离屏渲染到 32bpp DIB，再 `UpdateLayeredWindow` 呈现：12px 圆角卡片、柔和多层阴影、半透明渐变底色（深色/浅色两套）、成功蓝色 `=` 徽标 / 错误红色 `!` 徽标、右侧快捷键提示（`空格插入` / `Esc 关闭`）；结果/原因文字自动宽度，最大卡片宽约 320px，超出用省略号截断。
+- 主题跟随系统：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`；`WM_SETTINGCHANGE` / `WM_DPICHANGED` 时重绘。
+- 动画：出现约 130ms 淡入 + 6px 轻微上浮（15ms 定时器逐帧更新常量 alpha 与 y 偏移）；读取 `SPI_GETCLIENTAREAANIMATION`，系统关闭动画（减少动画）时直接显示终态。
+- 位置：优先取前台线程插入符（`GetGUIThreadInfo` + `ClientToScreen`，放在插入符下方，空间不足放上方）；取不到时回退到鼠标附近，再退到活动窗口右下；按目标显示器工作区裁剪，支持多显示器/DPI。
+- Per-Monitor V2：启动时 `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`，按目标显示器 `GetDpiForMonitor` 计算缩放，字体/圆角/阴影/尺寸均按物理像素重算。
+- 未使用 Win11 亚克力/模糊（分层窗口兼容性考虑），采用半透明渐变底色 + 柔和阴影；阴影为多层低透明度圆角矩形叠加（非高斯模糊）。
+
+### 6. 结果插入
+
+1. **首选 `SendInput` Unicode 文本**（`KEYEVENTF_UNICODE`，不读写剪贴板），追加到 `=` 后。
+2. **回退剪贴板粘贴**：仅当 `SendInput` 返回值不足/失败时：
+   - 保存当前剪贴板 `CF_UNICODETEXT` 文本与 `CF_HDROP` 文件列表；
+   - 写入结果文本，发送 `Ctrl+V`；
+   - 约 320ms 后定时恢复原文本/文件列表（退出前若未恢复会立即恢复）。
+   - 局限：不保存图片、HTML、RTF 等其他剪贴板格式；若原剪贴板仅有这些格式，回退后会丢失（已文档化）。
+3. 目标窗口是管理员权限（高完整性级别）时，普通权限进程的 `SendInput`/`Ctrl+V` 可能被 UIPI 拦截；本工具不做提权，需以管理员身份运行本工具才能向管理员窗口注入。
+4. 自身注入事件使用 `dwExtraInfo = 0x4551434C ("EQCL")` 标记且 Unicode 注入为 `VK_PACKET (0xE7)`，钩子一律忽略，避免自己插入的结果再次触发。
+
+### 7. 输入法（IME）处理与限制
+
+- 不写入日志、不联网、不保存表达式/历史；缓冲仅在内存中定长 128 字符。
+- **实测发现**：在 Windows 11 的 TSF 输入法（微软拼音）环境下，`ImmIsIME` 对美式布局 `0x04090409` 也返回 TRUE（对日文布局返回 FALSE），`ImmGetContext` 跨进程返回 NULL，无法可靠读取其它进程的 IME 组合串。因此采用**保守简单策略**：
+  - 按常见 CJK 输入法布局 KLID（`0804/0404/0C04/1004/1404/0411/0412/0413`、`E000-E5FF` 段）判断是否 IME 布局；非 IME 布局（如美式 `0409`）直接放行，**不会误杀普通英文界面**。
+  - IME 布局下通过前台窗口默认 IME 窗口 `WM_IME_CONTROL` 的转换模式判断中文/英文模式（`SendMessageTimeout` 20ms 超时，实测约 0.03ms/次）：
+    - **英文模式**（`IME_CMODE_NATIVE` 清除）：完全正常跟踪与触发（已实测微软拼音英文模式 + 0804 布局）。
+    - **中文模式**：字母键视为组合输入 → 清空缓冲、不记录、不触发、正常放行；数字/运算符/空格/`=` 仍照常跟踪与触发，所以中文界面下直接输入 `3*4=` 仍可正常计算（实测通过；测试中的 `box3*4=` 会被真实输入法组合成中文“波形*4=”，气泡仍正确算出 12 并插入）。
+  - 已知限制：无法真正感知组合态；在中文模式下“字母组合 + 用数字选候选词 + 立刻按 =”这类极端序列可能把候选数字当作新缓冲内容，存在误算风险；对未列入的第三方输入法布局不做 IME 拦截（按普通布局处理）。按“宁可漏触发不可错算”原则已优先避免误杀。
+- `--demo` 演示模式期间跳过前台轮询，避免切屏/输入法状态立刻关掉示例气泡（正常模式不受影响）。
+
+### 8. 系统托盘与单实例
+
+- 托盘图标运行时用 GDI 32bpp 位图绘制（蓝色渐变圆角方块 + 白色 `=`）并 `CreateIconIndirect`，无需外部 ico 资源；`Shell_NotifyIconW(NIM_ADD)` 添加，`TaskbarCreated` 消息在 Explorer 重启后自动恢复。
+- 单实例：命名互斥量 `Local\EqualCalc.SingleInstance`，已存在则直接退出（不影响运行中的实例）。
+- 托盘菜单弹出时宿主的隐藏消息窗口会临时移动到屏幕外并短暂显示以取得前台权限，菜单关闭后立即隐藏（否则在部分系统上菜单无法接收点击/ESC）。
+
+### 9. 隐私与资源
+
+- 不写日志文件、不联网、不修改系统设置；唯一可能的注册表写入是用户点击托盘“开机自启”时的 `HKCU\...\Run\EqualCalc`。
+- 键盘/鼠标钩子回调保持极快：不分配堆内存、不做文件/网络/绘制/插入；计算与气泡显示通过 `PostMessage` 交给主线程消息循环执行。钩子内仅做 O(1) 状态更新、ToUnicodeEx（`wFlags=0x4` 不改变死键状态）、以及 IME 布局下的有界 `SendMessageTimeout` 查询。
+- 实测（本机 Windows 11 22631，x64，release 构建）：
+  - 空闲（仅托盘+钩子，未弹过气泡）：CPU 10s 采样 **0.000%**；WorkingSet 8.0 MB，Private Bytes 1.6 MB，Private WorkingSet 1.1 MB，句柄 140，GDI 7，USER 9。
+  - 弹过气泡/加载 D2D/DWrite 后：Private Bytes 6.7 MB，WorkingSet 16.3 MB（大块为 d2d1/dwrite 共享 DLL 映射；私有工作集远低于 15MB 目标），句柄 215，GDI 11，USER 9。
+  - 压力：连续 100 次“弹气泡 → Esc 关闭”，GDI 11→11、句柄 215→215、Private Bytes 变化 -8KB（无增长）；正常退出后进程消失，无残留。
+
+## 项目结构
+
+```
+D:/my_code/[工具]等号计算/
+├── Cargo.toml
+├── README.md
+├── docs/screenshots/          # 气泡截图（深/浅/错误/超长省略）
+├── src/
+│   ├── lib.rs                 # 纯逻辑库入口（可脱离 Win32 单测）
+│   ├── calc.rs                # 表达式回溯/解析/求值、FixedStr、错误映射
+│   ├── decimal.rs             # 定长十进制（i128 + scale，四舍五入 half away from zero）
+│   ├── tracker.rs             # 128 字符输入跟踪 + 气泡交互状态机（纯逻辑）
+│   ├── main.rs                # 入口、单实例、消息循环、宿主窗口、托盘命令、轮询兜底
+│   └── win/
+│       ├── bubble.rs          # 分层窗口 + Direct2D/DirectWrite 渲染、定位、动画、DPI/主题刷新
+│       ├── hook.rs            # WH_KEYBOARD_LL / WH_MOUSE_LL / WinEvent 前台钩子 + IME 放行策略
+│       ├── insert.rs          # SendInput Unicode 插入 + 剪贴板回退（文本/文件列表保存恢复）
+│       ├── tray.rs            # 托盘图标绘制、气泡菜单、开机自启注册表读写
+│       ├── theme.rs           # 深浅主题、减少动画读取
+│       └── util.rs            # 宽字符串/矩形小工具
+├── examples/
+│   ├── smoke_target.rs        # 冒烟用目标窗口（标准 Win32 EDIT 控件）
+│   └── smoke_driver.rs        # 自动冒烟驱动（模拟真实按键/鼠标 + 资源压力）
+└── tests/acceptance.rs        # 验收用例（公共 API 级）
+```
+
+## 构建与测试
+
+环境：Rust stable（本机 1.100.1，MSVC toolchain），Windows 10/11 x64。
+
+```powershell
+cargo test                      # 纯逻辑单测 + 验收测试
+cargo build --release           # 产出 target/release/equalcalc.exe
+cargo build --release --example smoke_target --example smoke_driver
+```
+
+### 单元测试（`cargo test`）
+
+- `calc::tests` / `decimal::tests` / `tracker::tests`：共 31 个，覆盖任务书全部算式（`3*4=`、`abc3*4=`、`2*3*4=`、`(2+3)*4=`、`0.1+0.2=`、`1/3=`、`2^3=`、`2**3=`、`2×3=`、`2x3=`、`50%=`、`100*50%=`、`3 * 4 =`、`box3*4=`、`-5=`、`2*-3=`、`2^0.5=`、`2^-1=`）、非法输入（`abc=`、`1/0=`、`3+=`、`(-1)^0.5=`、括号不匹配、超长、`9999999999^99=` 溢出且 <100ms 返回）、优先级/舍入/上限、状态机退格/清空/连续 `=`/气泡期间字母/Esc/空格/点击的成功与错误分支。
+- `tests/acceptance.rs`：3 个公共 API 验收测试（19 条合法算式 + 全部非法用例 + 状态机分支），与单测一起 **34 passed / 0 failed**。
+
+### 实机冒烟（自动，使用目标 EDIT 窗口）
+
+```powershell
+# 普通美式键盘布局：31 项全 PASS（含单实例、插入、错误分支、点击气泡、焦点保持、优雅退出）
+.\target\release\examples\smoke_driver.exe .\target\release\examples\smoke_target.exe .\target\release\equalcalc.exe
+
+# 中文输入法布局（0804）+ 模拟 Shift 切英文模式：31 项全 PASS
+$env:SMOKE_ZH_EN=1; .\target\release\examples\smoke_driver.exe .\target\release\examples\smoke_target.exe .\target\release\equalcalc.exe
+
+# 强制剪贴板回退，并验证原文本+文件列表被恢复：34 项全 PASS
+$env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD_FILES=1
+.\target\release\examples\smoke_driver.exe .\target\release\examples\smoke_target.exe .\target\release\equalcalc.exe
+
+# 资源压力（100 次显示/关闭，检查 GDI/句柄/内存）
+.\target\release\examples\smoke_driver.exe .\target\release\examples\smoke_target.exe .\target\release\equalcalc.exe --stress
+```
+
+测试记录（2026-12-28，最终 release 构建）：
+
+- 上述普通 / 中文布局英文模式 / 剪贴板回退（文本+`CF_HDROP` 文件列表）全部 **ALL PASS**；`--stress` 100 轮后 GDI/句柄 0 增长、Private 内存 -8KB。
+- **Windows 11 记事本实机**：目标窗口切到美式布局后输入 `3*4=` → 气泡显示，记事本内容 `3*4=`；按空格 → 气泡关闭、内容变为 `3*4=12`、焦点仍在记事本；输入 `1/0=` → 气泡显示，按空格只关闭不插入（内容保持 `3*4=121/0=`）。通过（使用 `SendInput` 模拟按键，`--allow-injected`）。
+- **托盘菜单**：通过向宿主窗口投递托盘回调消息 + 真实鼠标点击验证：菜单正常弹出（暂停监听/开机自启/退出），ESC 可关闭；点击“暂停监听”后菜单文案变为“恢复监听”，再点恢复，最后点“退出”进程以退出码 0 优雅结束。
+- **10 秒超时**：`--demo` 气泡显示后 0.9s/6.4s 仍可见，11.6s 时已自动隐藏，进程存活；随后 `WM_CLOSE` 优雅退出。
+- **高 DPI**：在 175% 缩放（2480×1256 物理分辨率）下用 `--demo` 截图验证过深/浅/错误/超长气泡清晰、圆角/阴影/省略号正常；当前会话 100% 缩放（1024×768）下也重新截图与冒烟通过。
+- **未验证/限制**：
+  - 托盘图标本身：`Shell_NotifyIconW` 添加返回成功、菜单回调正常，但测试环境的任务栏为自动隐藏/图标折叠，未能在任务栏可视区域截图确认图标外观；
+  - 开机自启：为避免未经确认修改注册表，未在测试中点击该菜单项，仅代码审查；
+  - “减少动画”：读取 `SPI_GETCLIENTAREAANIMATION` 的分支已实现，未通过改系统设置实测关闭动画后的表现（动画本身逐帧进行了代码验证，最终截图在动画结束后）；
+  - 管理员权限目标窗口（UIPI 拦截）：未实测，按 Windows 机制记录在已知限制中；
+  - 剪贴板回退仅恢复文本与文件列表，不保留图片/HTML/RTF；极端 IME 组合+候选数字序列可能误算（见第 7 节）。
+
+## 开发/测试用参数
+
+| 参数/环境变量 | 用途 |
+|---|---|
+| `--demo` / `--demo=error` / `--demo=long` | 启动后弹出示例气泡（成功 12 / 错误“除数不能为 0” / 超长数字验证省略号），仅开发调试与截图；正常钩子、托盘仍工作 |
+| `--allow-injected` | 允许钩子处理注入的键盘/鼠标事件，仅供自动化冒烟；自身注入仍被忽略。正常使用不要加 |
+| `EQUALCALC_FORCE_CLIPBOARD=1` | 强制走剪贴板回退路径（验证保存/恢复），仅测试 |
+| `EQUALCALC_THEME=light\|dark` | 临时强制气泡主题（截图验收），仅开发 |
+| `SMOKE_ZH_EN=1` / `SMOKE_ZH_CN=1` | `smoke_target`/`smoke_driver` 使用中文布局（英文模式 / 保持中文模式） |
+
+## 已知风险与限制
+
+1. **管理员权限窗口**：目标进程以管理员运行时，普通权限的 `equalcalc.exe` 无法通过 `SendInput`/剪贴板粘贴注入；需同样以管理员身份启动本工具（本工具不自动提权，不改计划任务/UAC）。
+2. **IME 组合**：跨进程无法可靠读取组合串（`ImmGetContext` 返回 NULL；`ImmIsIME` 在 Win11 TSF 下对美式布局误报 TRUE）。当前策略保证中文模式下的纯数字/运算符算式与英文模式下的全部算式正常；字母组合按清缓冲处理；极端“组合 + 数字选词 + =”可能误判，第三方非 CJK 输入法不拦截。
+3. **剪贴板回退**：只保存/恢复 `CF_UNICODETEXT` 与 `CF_HDROP`；图片/HTML/RTF 等格式在回退粘贴后会丢失，仅在 `SendInput` 失败时触发。
+4. **注入事件被忽略**：正常模式忽略所有 `LLKHF_INJECTED` 事件（包括某些屏幕键盘/自动化工具/远程控制注入），这类输入不会触发气泡。
+5. **`x` 规则**：仅小写 `x` 在两侧均为操作数（数字、`)`、`%`）时当乘号；大写 `X` 或其它位置按边界处理；`x(` 不当作乘法。
+6. **括号/长度/范围**：超过 128 字符、32 层括号或结果 > `1e15` 报错；不支持隐式乘法、函数、科学计数法。
+7. **气泡外观**：未做 Win11 亚克力模糊；半透明底色 + 多层阴影模拟毛玻璃感。
+8. **测试环境**：仓库当前工作树在 Orca worktree 分支，提交后已同步快进到主目录 `main`；测试期间运行过的 `smoke_target`/`equalcalc` 进程均已清理。
+
+## 版本历史
+
+| 版本 | 日期 | 说明 |
+|---|---|---|
+| v0.1.0 | 2026-12-28 | 首版：表达式解析/十进制求值、输入状态机、分层气泡（D2D/DWrite、深浅主题、DPI、动画、省略号）、全局键盘/鼠标/前台钩子、SendInput+剪贴板回退插入、托盘菜单/开机自启、单实例、--demo、单测+验收+自动冒烟与资源压力测试、README 与截图 |
