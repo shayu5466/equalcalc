@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
 };
 
-use equalcalc::calc::FixedStr;
+use equalcalc::calc::{extract_expression, FixedStr};
 use equalcalc::tracker::{Event, Payload, Session};
 use win::bubble::Bubble;
 use win::insert::ClipboardBackup;
@@ -63,6 +63,8 @@ pub struct AppState {
     pub mutex: HANDLE,
     pub poll_timer: bool,
     pub demo_mode: bool,
+    /// `--demo` 演示用的原算式（正常模式从输入缓冲回溯）。
+    pub demo_expr: Option<String>,
     /// 钩子维护的修饰键状态位：SHIFT=1 CTRL=2 ALT=4 WIN=8
     pub mods: u8,
 }
@@ -89,6 +91,7 @@ impl AppState {
             mutex: HANDLE(core::ptr::null_mut()),
             poll_timer: false,
             demo_mode: false,
+            demo_expr: None,
             mods: 0,
         }
     }
@@ -299,8 +302,13 @@ unsafe extern "system" fn host_wndproc(
     };
     match msg {
         WM_SHOW => {
+            let expr = if a.demo_mode {
+                a.demo_expr.clone().unwrap_or_default()
+            } else {
+                extract_expression(a.session.buffer()).iter().collect::<String>()
+            };
             if let Some(payload) = a.session.bubble() {
-                if !a.bubble.show(payload) {
+                if !a.bubble.show(payload, &expr) {
                     a.session.clear_all();
                     a.bubble.hide();
                 }
@@ -475,11 +483,15 @@ fn main() {
         // --demo：启动后立即弹出示例气泡（不影响正常钩子/托盘；演示期间不因 IME 轮询自动关闭）
         if let Some(kind) = demo {
             st.demo_mode = true;
-            let payload = match kind.as_str() {
-                "error" => Payload::Error("除数不能为 0"),
-                "long" => Payload::Success(FixedStr::from_ascii("1234567890123456789012345678901234567890")),
-                _ => Payload::Success(FixedStr::from_ascii("12")),
+            let (expr, payload) = match kind.as_str() {
+                "error" => ("1/0", Payload::Error("除数不能为 0")),
+                "long" => (
+                    "1234567890123456789012345678901234567890",
+                    Payload::Success(FixedStr::from_ascii("1234567890123456789012345678901234567890")),
+                ),
+                _ => ("3*4", Payload::Success(FixedStr::from_ascii("12"))),
             };
+            st.demo_expr = Some(expr.to_string());
             st.session.set_bubble(payload);
             let _ = unsafe { PostMessageW(Some(host), WM_SHOW, WPARAM(0), LPARAM(0)) };
         }

@@ -659,7 +659,7 @@ fn main() {
     ms(250);
     pass!(!bubble_visible(), "outside_click_clears", format!("text={:?}", edit_text(edit)));
 
-    // 10) 错误提示文字视觉由 --demo=error 单独截图验证；这里再验证带空格表达式
+    // 10) 错误气泡仅显示原算式与 null 结果胶囊（成功/错误同版式同配色），视觉由 --demo=error 截图验证；这里再验证带空格表达式
     set_edit_text(edit, "");
     type_text("3 * 4 =");
     ms(250);

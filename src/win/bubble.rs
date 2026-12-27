@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -59,12 +59,73 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
+#[derive(Clone, Copy)]
+struct BubblePalette {
+    shadow_alpha: f32,
+    card_top: D2D1_COLOR_F,
+    card_bottom: D2D1_COLOR_F,
+    card_border: D2D1_COLOR_F,
+    expr_color: D2D1_COLOR_F,
+    capsule_bg: D2D1_COLOR_F,
+    capsule_border: D2D1_COLOR_F,
+    result_color: D2D1_COLOR_F,
+}
+
+/// 深/浅两套中性灰阶配色：成功与错误完全共用，不使用任何强调色。
+fn palette(dark: bool) -> BubblePalette {
+    if dark {
+        BubblePalette {
+            shadow_alpha: 0.038,
+            card_top: rgba(0.165, 0.165, 0.165, 0.94),
+            card_bottom: rgba(0.105, 0.105, 0.105, 0.94),
+            card_border: rgba(1.0, 1.0, 1.0, 0.10),
+            expr_color: rgba(0.64, 0.64, 0.64, 1.0),
+            capsule_bg: rgba(1.0, 1.0, 1.0, 0.09),
+            capsule_border: rgba(1.0, 1.0, 1.0, 0.08),
+            result_color: rgba(0.96, 0.96, 0.96, 1.0),
+        }
+    } else {
+        BubblePalette {
+            shadow_alpha: 0.024,
+            card_top: rgba(1.0, 1.0, 1.0, 0.97),
+            card_bottom: rgba(0.955, 0.955, 0.955, 0.97),
+            card_border: rgba(0.0, 0.0, 0.0, 0.08),
+            expr_color: rgba(0.44, 0.44, 0.44, 1.0),
+            capsule_bg: rgba(0.0, 0.0, 0.0, 0.055),
+            capsule_border: rgba(0.0, 0.0, 0.0, 0.06),
+            result_color: rgba(0.10, 0.10, 0.10, 1.0),
+        }
+    }
+}
+
+pub const ERROR_RESULT_TEXT: &str = "null";
+
+/// 结果胶囊文字：成功显示结果，错误统一精确显示 `null`，不展示任何错误原因文案。
+fn result_text(payload: Payload) -> String {
+    match payload {
+        Payload::Success(r) => r.as_str().to_string(),
+        Payload::Error(_) => ERROR_RESULT_TEXT.to_string(),
+    }
+}
+
+/// 顶部原算式文案：在回溯出的算式后补上触发用的 `=`。
+fn display_expression(expr: &str) -> String {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        "=".to_string()
+    } else {
+        format!("{trimmed}=")
+    }
+}
+
 pub struct Bubble {
     pub hwnd: HWND,
     pub visible: bool,
     /// 卡片区域（屏幕坐标，物理像素），用于命中测试与鼠标钩子判断。
     pub card_rect: RECT,
     pub payload: Option<Payload>,
+    /// 顶部显示的原算式（不含触发用的 `=`，渲染时补齐）。
+    expr: String,
     // D2D/DWrite
     factory: Option<ID2D1Factory>,
     dwrite: Option<IDWriteFactory>,
@@ -100,6 +161,7 @@ impl Bubble {
             visible: false,
             card_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             payload: None,
+            expr: String::new(),
             factory: None,
             dwrite: None,
             rt: None,
@@ -447,19 +509,24 @@ impl Bubble {
         }
         let Some(dwrite) = self.dwrite.clone() else { return false };
         let Some(rt) = self.rt.clone() else { return false };
-        let (is_ok, text): (bool, String) = match payload {
-            Payload::Success(s) => (true, s.as_str().to_string()),
-            Payload::Error(msg) => (false, msg.to_string()),
-        };
+        let text = result_text(payload);
+        let expr_text = display_expression(&self.expr);
         let dark = self.dark;
-        let card_h_f = (44.0 * scale).round();
+        let pal = palette(dark);
+
         let shadow_pad_f = (14.0 * scale).round();
-        let pad_in = 12.0 * scale;
-        let icon_sz = 22.0 * scale;
-        let icon_gap = 9.0 * scale;
-        let hint_gap = 10.0 * scale;
-        let max_card = 320.0 * scale;
-        let min_card = 104.0 * scale;
+        let in_pad_x = (12.0 * scale).round();
+        let in_pad_top = (10.0 * scale).round();
+        let in_pad_bottom = (10.0 * scale).round();
+        let expr_h = (18.0 * scale).round();
+        let line_gap = (4.0 * scale).round();
+        let capsule_h = (24.0 * scale).round();
+        let capsule_pad = (9.0 * scale).round();
+        let card_h_f = in_pad_top + expr_h + line_gap + capsule_h + in_pad_bottom;
+        let max_card = (320.0 * scale).round();
+        let min_card = (92.0 * scale).round();
+        let radius = 12.0 * scale;
+        let capsule_radius = capsule_h / 2.0;
         let fam = wide("Microsoft YaHei UI");
 
         let mk_fmt = |size: f32, weight, align_center: bool| -> Option<IDWriteTextFormat> {
@@ -483,9 +550,8 @@ impl Bubble {
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             Some(fmt)
         };
-        let Some(fmt_text) = mk_fmt(15.0 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, false) else { return false };
-        let Some(fmt_hint) = mk_fmt(11.0 * scale, DWRITE_FONT_WEIGHT_REGULAR, false) else { return false };
-        let Some(fmt_icon) = mk_fmt(14.0 * scale, DWRITE_FONT_WEIGHT_BOLD, true) else { return false };
+        let Some(fmt_expr) = mk_fmt(12.0 * scale, DWRITE_FONT_WEIGHT_REGULAR, false) else { return false };
+        let Some(fmt_result) = mk_fmt(15.0 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, false) else { return false };
 
         let mk_layout = |fmt: &IDWriteTextFormat, text: &str, max_w: f32, max_h: f32, ellipsis: bool| -> Option<IDWriteTextLayout> {
             let units: Vec<u16> = text.encode_utf16().collect();
@@ -503,26 +569,32 @@ impl Bubble {
             Some(layout)
         };
 
-        let hint_str = if is_ok { "空格插入" } else { "Esc 关闭" };
-        let Some(hint_layout) = mk_layout(&fmt_hint, hint_str, 140.0 * scale, card_h_f, false) else { return false };
-        let mut hm = DWRITE_TEXT_METRICS::default();
-        if hint_layout.GetMetrics(&mut hm).is_err() {
-            return false;
-        }
-        let hint_w = hm.width.ceil();
+        let measure = |fmt: &IDWriteTextFormat, s: &str| -> Option<f32> {
+            let layout = mk_layout(fmt, s, 100000.0, 1000.0, false)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_err() {
+                return None;
+            }
+            Some(m.width)
+        };
+        let Some(expr_nat) = measure(&fmt_expr, &expr_text) else { return false };
+        let Some(result_nat) = measure(&fmt_result, &text) else { return false };
 
-        let content_max = (max_card - 2.0 * pad_in - icon_sz - icon_gap - hint_gap - hint_w).max(48.0 * scale);
-        let Some(text_layout) = mk_layout(&fmt_text, &text, content_max, card_h_f, true) else { return false };
-        let mut tm = DWRITE_TEXT_METRICS::default();
-        if text_layout.GetMetrics(&mut tm).is_err() {
-            return false;
-        }
-        let text_w = tm.width;
-
-        let card_w_f = (pad_in + icon_sz + icon_gap + text_w + hint_gap + hint_w + pad_in)
-            .clamp(min_card, max_card);
+        let max_inner = max_card - 2.0 * in_pad_x;
+        let expr_w = expr_nat.ceil().max(1.0);
+        let result_text_limit = (max_inner - 2.0 * capsule_pad).max(16.0 * scale);
+        let result_content_w = result_nat.ceil().min(result_text_limit);
+        let capsule_w = result_content_w + 2.0 * capsule_pad;
+        let content_w = expr_w.max(capsule_w);
+        let card_w_f = (content_w + 2.0 * in_pad_x).clamp(min_card, max_card);
         let card_w = card_w_f.ceil() as i32;
         let card_h = card_h_f as i32;
+        let inner_w = card_w as f32 - 2.0 * in_pad_x;
+        let result_layout_w = (capsule_w - 2.0 * capsule_pad).max(1.0);
+
+        let Some(expr_layout) = mk_layout(&fmt_expr, &expr_text, inner_w, expr_h, true) else { return false };
+        let Some(result_layout) = mk_layout(&fmt_result, &text, result_layout_w, capsule_h, true) else { return false };
+
         let shadow_pad = shadow_pad_f as i32;
         let win_w = card_w + 2 * shadow_pad;
         let win_h = card_h + 2 * shadow_pad;
@@ -536,13 +608,12 @@ impl Bubble {
         self.win_w = win_w;
         self.win_h = win_h;
 
-        let pad_x = shadow_pad as f32;
-        let pad_y = shadow_pad as f32;
-        let card_left = pad_x;
-        let card_top = pad_y;
-        let card_right = pad_x + card_w as f32;
-        let card_bottom = pad_y + card_h as f32;
-        let radius = 12.0 * scale;
+        let origin_x = shadow_pad as f32;
+        let origin_y = shadow_pad as f32;
+        let card_left = origin_x;
+        let card_top = origin_y;
+        let card_right = origin_x + card_w as f32;
+        let card_bottom = origin_y + card_h as f32;
 
         let bind_rect = RECT { left: 0, top: 0, right: win_w, bottom: win_h };
         if rt.BindDC(self.memdc, &bind_rect).is_err() {
@@ -555,7 +626,6 @@ impl Bubble {
 
         // 柔和阴影：10 层由外到内叠加的低透明度圆角矩形
         let layers = 10;
-        let base_a = if dark { 0.038 } else { 0.024 };
         for k in (1..=layers).rev() {
             let t = k as f32 / layers as f32;
             let grow = shadow_pad_f * t;
@@ -569,17 +639,12 @@ impl Bubble {
                 radiusX: radius + grow * 0.6,
                 radiusY: radius + grow * 0.6,
             };
-            if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, base_a), None) {
+            if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, pal.shadow_alpha), None) {
                 rt.FillRoundedRectangle(&rr, &brush);
             }
         }
 
-        // 卡片渐变底色
-        let (top_c, bottom_c) = if dark {
-            (rgba(0.180, 0.180, 0.204, 0.965), rgba(0.102, 0.102, 0.122, 0.965))
-        } else {
-            (rgba(1.0, 1.0, 1.0, 0.972), rgba(0.957, 0.957, 0.969, 0.972))
-        };
+        // 卡片底色：中性半透明渐变
         let card_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: card_left,
@@ -591,8 +656,8 @@ impl Bubble {
             radiusY: radius,
         };
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: top_c },
-            D2D1_GRADIENT_STOP { position: 1.0, color: bottom_c },
+            D2D1_GRADIENT_STOP { position: 0.0, color: pal.card_top },
+            D2D1_GRADIENT_STOP { position: 1.0, color: pal.card_bottom },
         ];
         if let Ok(coll) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -605,82 +670,47 @@ impl Bubble {
         }
 
         // 细边框
-        let border = if dark {
-            rgba(1.0, 1.0, 1.0, 0.11)
-        } else {
-            rgba(0.0, 0.0, 0.0, 0.09)
-        };
-        if let Ok(brush) = rt.CreateSolidColorBrush(&border, None) {
+        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.card_border, None) {
             rt.DrawRoundedRectangle(&card_rr, &brush, 1.0 * scale, None);
         }
 
-        // 强调色
-        let accent = if is_ok {
-            if dark {
-                rgba(0.45, 0.68, 1.0, 1.0)
-            } else {
-                rgba(0.145, 0.388, 0.922, 1.0)
-            }
-        } else if dark {
-            rgba(1.0, 0.49, 0.45, 1.0)
-        } else {
-            rgba(0.82, 0.23, 0.24, 1.0)
-        };
-        let accent_bg = rgba(accent.r, accent.g, accent.b, if is_ok { 0.17 } else { 0.14 });
-        let text_color = if dark {
-            rgba(0.96, 0.96, 0.97, 1.0)
-        } else {
-            rgba(0.10, 0.10, 0.12, 1.0)
-        };
-        let hint_color = if dark {
-            rgba(0.62, 0.62, 0.67, 1.0)
-        } else {
-            rgba(0.47, 0.47, 0.52, 1.0)
-        };
-
-        let icon_x = card_left + pad_in;
-        let icon_y = card_top + (card_h_f - icon_sz) / 2.0;
-        let icon_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: icon_x,
-                top: icon_y,
-                right: icon_x + icon_sz,
-                bottom: icon_y + icon_sz,
-            },
-            radiusX: 7.0 * scale,
-            radiusY: 7.0 * scale,
-        };
-        if let Ok(brush) = rt.CreateSolidColorBrush(&accent_bg, None) {
-            rt.FillRoundedRectangle(&icon_rr, &brush);
-        }
-        let glyph = if is_ok { "=" } else { "!" };
-        if let Some(gl) = mk_layout(&fmt_icon, glyph, icon_sz, icon_sz, false) {
-            if let Ok(brush) = rt.CreateSolidColorBrush(&accent, None) {
-                rt.DrawTextLayout(
-                    Vector2 { X: icon_x, Y: icon_y - 0.5 * scale },
-                    &gl,
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
-            }
-        }
-
-        // 结果 / 错误文字
-        let text_x = icon_x + icon_sz + icon_gap;
-        if let Ok(brush) = rt.CreateSolidColorBrush(&text_color, None) {
+        // 上方原算式（中性灰）
+        let expr_x = card_left + in_pad_x;
+        let expr_y = card_top + in_pad_top;
+        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.expr_color, None) {
             rt.DrawTextLayout(
-                Vector2 { X: text_x, Y: card_top },
-                &text_layout,
+                Vector2 { X: expr_x, Y: expr_y },
+                &expr_layout,
                 &brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
         }
-        // 右侧提示
-        let hint_x = card_right - pad_in - hint_w;
-        if let Ok(brush) = rt.CreateSolidColorBrush(&hint_color, None) {
+
+        // 下方紧凑结果胶囊（成功与错误完全同版式/同配色；错误文字为 null）
+        let cap_left = card_left + in_pad_x;
+        let cap_top = card_top + in_pad_top + expr_h + line_gap;
+        let cap_right = cap_left + capsule_w;
+        let cap_bottom = cap_top + capsule_h;
+        let cap_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cap_left,
+                top: cap_top,
+                right: cap_right,
+                bottom: cap_bottom,
+            },
+            radiusX: capsule_radius,
+            radiusY: capsule_radius,
+        };
+        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.capsule_bg, None) {
+            rt.FillRoundedRectangle(&cap_rr, &brush);
+        }
+        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.capsule_border, None) {
+            rt.DrawRoundedRectangle(&cap_rr, &brush, 1.0 * scale, None);
+        }
+        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.result_color, None) {
             rt.DrawTextLayout(
-                Vector2 { X: hint_x, Y: card_top },
-                &hint_layout,
+                Vector2 { X: cap_left + capsule_pad, Y: cap_top },
+                &result_layout,
                 &brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
@@ -690,8 +720,8 @@ impl Bubble {
         true
     }
 
-    /// 显示气泡（payload 已由 Session 给出）。返回是否成功显示。
-    pub fn show(&mut self, payload: Payload) -> bool {
+    /// 显示气泡（payload 与顶部原算式已由状态机/平台层给出）。返回是否成功显示。
+    pub fn show(&mut self, payload: Payload, expr: &str) -> bool {
         unsafe {
             if self.hwnd.0.is_null() {
                 return false;
@@ -710,6 +740,8 @@ impl Bubble {
             let (work, dpi) = Self::monitor_info_at(monitor_pt);
             self.dpi = dpi;
             let scale = dpi as f32 / 96.0;
+            self.expr.clear();
+            self.expr.push_str(expr);
             if !self.render(payload, scale) {
                 return false;
             }
@@ -806,6 +838,7 @@ impl Bubble {
             }
             self.visible = false;
             self.payload = None;
+            self.expr.clear();
             self.card_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         }
     }
@@ -923,6 +956,57 @@ unsafe extern "system" fn bubble_wndproc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use equalcalc::calc::FixedStr;
+
+    fn neutral(c: D2D1_COLOR_F) -> bool {
+        (c.r - c.g).abs() < 1e-6 && (c.g - c.b).abs() < 1e-6
+    }
+
+    #[test]
+    fn success_and_error_share_neutral_palette() {
+        for dark in [true, false] {
+            let p = palette(dark);
+            for c in [
+                p.card_top,
+                p.card_bottom,
+                p.card_border,
+                p.expr_color,
+                p.capsule_bg,
+                p.capsule_border,
+                p.result_color,
+            ] {
+                assert!(
+                    neutral(c),
+                    "配色必须为中性灰阶: dark={dark} r={} g={} b={}",
+                    c.r,
+                    c.g,
+                    c.b
+                );
+            }
+            assert!(p.card_top.a < 1.0 && p.card_bottom.a < 1.0, "卡片应为半透明底色");
+            assert!(p.shadow_alpha > 0.0 && p.shadow_alpha < 0.1, "应为柔和阴影");
+        }
+    }
+
+    #[test]
+    fn result_text_is_exact_null_for_errors() {
+        assert_eq!(result_text(Payload::Error("除数不能为 0")), "null");
+        assert_eq!(result_text(Payload::Error("括号不匹配")), "null");
+        assert_eq!(result_text(Payload::Success(FixedStr::from_ascii("12"))), "12");
+        assert_eq!(ERROR_RESULT_TEXT, "null");
+    }
+
+    #[test]
+    fn expression_line_appends_equals() {
+        assert_eq!(display_expression("3*4"), "3*4=");
+        assert_eq!(display_expression("  1/0  "), "1/0=");
+        assert_eq!(display_expression(""), "=");
     }
 }
 
