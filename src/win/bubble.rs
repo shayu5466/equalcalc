@@ -453,17 +453,21 @@ impl Bubble {
         }
     }
 
-    /// 固定位置：气泡窗口水平居中于工作区，下缘距工作区底边（任务栏上沿）
-    /// 24 逻辑像素（按 DPI 缩放），放不下时夹紧到工作区内。
+    /// 固定位置：可见胶囊（card）水平居中于工作区、下缘距工作区底边
+    /// （任务栏上沿）24 逻辑像素（按 DPI 缩放），放不下时夹紧到工作区
+    /// 内；窗口（含阴影边距）整体随胶囊平移。
     fn place(&mut self, work: RECT, scale: f32) {
         let margin = self.shadow_pad + (4.0 * scale).round() as i32;
-        let (x, y) = fixed_bottom_pos(work, self.win_w, self.win_h, scale, margin);
-        self.final_pos = POINT { x, y };
+        let (x, y) = fixed_bottom_pos(work, self.card_w, self.card_h, scale, margin);
         self.card_rect = RECT {
-            left: x + self.shadow_pad,
-            top: y + self.shadow_pad,
-            right: x + self.shadow_pad + self.card_w,
-            bottom: y + self.shadow_pad + self.card_h,
+            left: x,
+            top: y,
+            right: x + self.card_w,
+            bottom: y + self.card_h,
+        };
+        self.final_pos = POINT {
+            x: x - self.shadow_pad,
+            y: y - self.shadow_pad,
         };
     }
 
@@ -879,11 +883,12 @@ impl Drop for Bubble {
     }
 }
 
-/// 固定位置纯函数：给定目标显示器工作区 `work`、气泡窗口尺寸（卡片 +
-/// 阴影边距）`w`/`h`、DPI 缩放 `scale` 与工作区边距 `margin`，返回窗口
-/// 左上角 (x, y)：水平居中于工作区，下缘距工作区底边（任务栏上沿）
-/// `BOTTOM_GAP` 逻辑像素（按 DPI 缩放为物理像素）；窗口放不下时夹紧到
-/// 工作区内（沿用 clamp 思路，放不下时钉在允许区域左上角）。
+/// 固定位置纯函数：给定目标显示器工作区 `work`、**可见胶囊（card）尺寸**
+/// `w`/`h`、DPI 缩放 `scale` 与工作区边距 `margin`，返回胶囊左上角 (x, y)：
+/// 水平居中于工作区（胶囊与含阴影边距的窗口同心，数值等价），**胶囊下缘**
+/// 距工作区底边（任务栏上沿）`BOTTOM_GAP` 逻辑像素（按 DPI 缩放为物理
+/// 像素）；放不下时夹紧到工作区内（沿用 clamp 思路，放不下时钉在允许
+/// 区域左上角）。含阴影边距的窗口位置由调用方减去 shadow_pad 得到。
 fn fixed_bottom_pos(work: RECT, w: i32, h: i32, scale: f32, margin: i32) -> (i32, i32) {
     let bottom_gap = (BOTTOM_GAP * scale).round() as i32;
     let x = work.left + (work.right - work.left - w) / 2;
@@ -1089,17 +1094,20 @@ mod tests {
     fn fixed_pos_is_horizontally_centered() {
         let work = work_1080p();
         let (x, y) = fixed_bottom_pos(work, 60, 60, 1.0, 20);
-        // centered: (1920 - 60) / 2 = 930
+        // card centered: (1920 - 60) / 2 = 930 (the window, wrapping the
+        // card with a symmetric shadow pad, is centered on the same axis)
         assert_eq!(x, 930);
-        assert_eq!(x + 60, 990); // mid of the window == mid of the work area
         assert_eq!((x + 30) * 2, work.left + work.right);
         assert_eq!(y, 1040 - 24 - 60);
     }
 
     #[test]
-    fn fixed_pos_bottom_edge_is_24_logical_px_above_work_bottom() {
+    fn fixed_pos_card_bottom_is_24_logical_px_above_work_bottom() {
         let work = work_1080p();
-        // 96 DPI: exactly 24 physical px above the taskbar top edge
+        // 96 DPI: the visible capsule bottom edge sits exactly 24 physical
+        // px above the taskbar top edge. The layered window rect (card plus
+        // the symmetric shadow pad, translated by -shadow_pad) may hang
+        // `shadow_pad` lower — the soft shadow is decoration, not content.
         let (_, y) = fixed_bottom_pos(work, 60, 60, 1.0, 20);
         assert_eq!(y + 60, work.bottom - 24);
         // off-origin monitor work area: the gap is measured from work.bottom
@@ -1110,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_pos_scales_bottom_gap_with_dpi() {
+    fn fixed_pos_scales_card_bottom_gap_with_dpi() {
         let work = work_1080p();
         // 150% DPI: the 24 logical px gap becomes 36 physical px
         let (x, y) = fixed_bottom_pos(work, 90, 90, 1.5, 30);
@@ -1123,10 +1131,11 @@ mod tests {
     }
 
     #[test]
-    fn fixed_pos_clamps_when_window_exceeds_work_area() {
+    fn fixed_pos_clamps_when_card_exceeds_work_area() {
         let work = work_1080p();
-        // wider and taller than the work area: pinned to the allowed band's
-        // top-left corner (max_* collapse onto min_*), fully inside the work area
+        // card wider and taller than the work area: pinned to the allowed
+        // band's top-left corner (max_* collapse onto min_*), fully inside
+        // the work area
         let margin = 20;
         let (x, y) = fixed_bottom_pos(work, 3000, 2000, 1.0, margin);
         assert_eq!(x, work.left + margin);

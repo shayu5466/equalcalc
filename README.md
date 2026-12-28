@@ -14,7 +14,7 @@
 - **平台**：Windows 10 / 11 x64（Per-Monitor V2 DPI 感知）
 - **语言**：Rust（edition 2021），原生 Win32 API + Direct2D / DirectWrite；无 WebView / 重型 GUI 框架
 - **依赖**：`windows`（Win32 API）、`windows-numerics`（D2D 向量类型，随 `windows` 一起的轻量纯数学 crate）；十进制运算为自研定长 `i128` 实现，未引入第三方大数/十进制库
-- **状态**：v0.3.0 气泡定位简化：去掉整套光标定位链（系统插入符/UIA/MSAA/几何估算），改为固定显示在前台窗口所在显示器工作区底部居中、任务栏上方 24 逻辑像素（2026-12-29）
+- **状态**：v0.3.0 气泡定位简化：去掉整套光标定位链（系统插入符/UIA/MSAA/几何估算），改为固定显示在前台窗口所在显示器工作区底部居中、可见胶囊下缘距任务栏上沿 24 逻辑像素（2026-12-29）
 - **产物**：单 exe，`target/release/equalcalc.exe`（约 185 KB，无外部资源文件；运行时使用系统自带 d2d1.dll / dwrite.dll）
 
 ## 快速使用
@@ -105,7 +105,7 @@ cargo build --release
 - 宽度按结果文本自动测量，最大约 320px；超长结果用字符级省略号截断。
 - 主题跟随系统：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`；`WM_SETTINGCHANGE` / `WM_DPICHANGED` 时重绘。
 - 动画：出现约 150ms 淡入 + 2px 上浮（15ms 定时器逐帧更新常量 alpha 与 y 偏移）；读取 `SPI_GETCLIENTAREAANIMATION`，系统关闭动画（减少动画）时直接显示终态。
-- 位置（固定）：前台窗口所在显示器（`GetForegroundWindow` → `MonitorFromWindow(MONITOR_DEFAULTTONEAREST)` → `GetMonitorInfoW` 的 `rcWork`，已排除任务栏）的可用工作区**水平居中**，气泡窗口**下缘距工作区底边（任务栏上沿）24 逻辑像素**，按该显示器 DPI（`GetDpiForMonitor(MDT_EFFECTIVE_DPI)`）缩放为物理像素；窗口放不下时按工作区夹紧（放不下时钉在允许区域左上角）。纯函数单测覆盖（水平居中、距底 24 逻辑 px、DPI 缩放、超尺寸夹紧）。
+- 位置（固定）：前台窗口所在显示器（`GetForegroundWindow` → `MonitorFromWindow(MONITOR_DEFAULTTONEAREST)` → `GetMonitorInfoW` 的 `rcWork`，已排除任务栏）的可用工作区**水平居中**（胶囊与含阴影边距的窗口同心），**可见胶囊（card）下缘距工作区底边（任务栏上沿）24 逻辑像素**，按该显示器 DPI（`GetDpiForMonitor(MDT_EFFECTIVE_DPI)`）缩放为物理像素；窗口（含柔和阴影边距）随胶囊整体平移，其外框下缘会比胶囊低一个阴影边距（阴影为视觉装饰、`HTTRANSPARENT` 可穿透，不算入间距）；胶囊放不下时按工作区夹紧（放不下时钉在允许区域左上角）。纯函数单测覆盖（水平居中、胶囊距底 24 逻辑 px、DPI 缩放、超尺寸夹紧）。
 - Per-Monitor V2：启动时 `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`，按目标显示器 `GetDpiForMonitor` 计算缩放，字体/圆角/阴影/尺寸均按物理像素重算。
 - 未使用 Win11 亚克力/模糊（分层窗口兼容性考虑），采用半透明底色 + 柔和阴影。
 
@@ -280,9 +280,10 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
 
 ### v0.3.0 验证记录（2026-12-29）
 
-- `cargo test`：**53 passed / 0 failed**（删除 `win::uia::tests` 8 项，新增 `fixed_bottom_pos` 固定位置纯函数单测 4 项：水平居中、下缘距工作区底边 24 逻辑 px（含负坐标多显示器工作区）、DPI 1.5x/2x 底距缩放、窗口超工作区夹紧）；`cargo build --release` / `--examples` 成功。
+- `cargo test`：**53 passed / 0 failed**（删除 `win::uia::tests` 8 项，新增 `fixed_bottom_pos` 固定位置纯函数单测 4 项：水平居中、**可见胶囊下缘**距工作区底边 24 逻辑 px（含负坐标多显示器工作区）、DPI 1.5x/2x 底距缩放、胶囊超工作区夹紧）；`cargo build --release` / `--examples` 成功。
 - 冒烟：**37 项 PASS / 2 项 FAIL**（`paste_shift_insert_lands` / `paste_shift_insert_inserts`，v0.2.2 已记录的 Shift+Insert 环境性失败，非本次回归）。冒烟首跑曾大面积 FAIL，根因是当时还有一个旧版 v0.2.3 实例在跑（单实例互斥导致新实例退出、气泡由旧实例弹出且位置为旧光标定位），清掉旧实例后干净重跑即恢复 37/2 基线。
-- **固定位置实机验证**（release + `--allow-injected --demo`，探针读气泡窗口矩形与前台显示器 `rcWork` 数值对照）：当前会话 1024×768、任务栏 58px、工作区 (0,0,1024,710)、DPI 100%：气泡窗口 rect (465,626)-(558,686)（93×60 = 61 胶囊 + 2×16 阴影边距），水平居中偏差 **0.5px**（93px 奇数宽整数除法舍入），下缘距工作区底边 **24px 精确**；冒烟中的气泡 rect 与探针一致。截图像素采样：胶囊中心 RGB(31,31,35)（深色主题设计值叠加背景），65 采样点 61 命中（`AgentTemp/zhanlu 临时目录 equalcalc_v030_fixedpos.png`）。
+- **固定位置实机验证**（release + `--allow-injected --demo`，探针读气泡窗口矩形与前台显示器 `rcWork` 数值对照）：当前会话 1024×768、任务栏 58px、工作区 (0,0,1024,710)、DPI 100%：气泡窗口 rect (465,642)-(558,702)（93×60 = 61 胶囊 + 2×16 阴影边距），胶囊 rect (481,658)-(542,686)，水平居中偏差 **0.5px**（61px 奇数宽整数除法舍入，窗口与胶囊同心），**胶囊下缘距工作区底边 24px 精确**（窗口外框下缘距底 8px = 24 − 16 阴影边距，阴影为可穿透装饰）；冒烟中的气泡 rect 与探针一致。截图像素采样：胶囊中心 RGB(31,31,35)（深色主题设计值叠加背景），65 采样点 61 命中（`AgentTemp/zhanlu 临时目录 equalcalc_v030_card24.png`）。
+- **规格修正记录**：v0.3.0 首版误把「24 逻辑像素」作用在含阴影边距的窗口外框上（胶囊实际距底 40px），验收后修正为**可见胶囊下缘**距工作区底边 24 逻辑像素（窗口随胶囊平移）。
 - **未验证/限制（v0.3.0）**：
   - 多显示器环境（气泡应随前台窗口切到所在显示器）当前会话为单屏，未实机切换验证；探针与实现使用同一 `MonitorFromWindow` 规则，多屏由纯函数 + 代码路径保证；
   - 非 100% DPI 显示器上的实机弹泡未验证（`--demo` 高 DPI 截图属 v0.2.x 记录；DPI 缩放由单测覆盖）；
@@ -306,7 +307,7 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
 4. **注入事件被忽略**：正常模式忽略所有 `LLKHF_INJECTED` 事件（包括某些屏幕键盘/自动化工具/远程控制注入），这类输入不会触发气泡。
 5. **`x` 规则**：仅小写 `x` 在两侧均为操作数（数字、`)`、`%`）时当乘号；大写 `X` 或其它位置按边界处理；`x(` 不当作乘法。
 6. **括号/长度/范围**：超过 128 字符、32 层括号或结果 > `1e15` 报错；不支持隐式乘法、函数、科学计数法。
-7. **气泡外观与位置**：未做 Win11 亚克力模糊；单行结果胶囊 + 半透明底色 + 多层柔和阴影，无强调色；成功与错误仅结果文字不同（错误统一 `null`）。位置固定为前台窗口所在显示器工作区底部居中、任务栏上沿上方 24 逻辑像素（v0.3.0 起不再跟随输入光标）。
+7. **气泡外观与位置**：未做 Win11 亚克力模糊；单行结果胶囊 + 半透明底色 + 多层柔和阴影，无强调色；成功与错误仅结果文字不同（错误统一 `null`）。位置固定为前台窗口所在显示器工作区底部居中、可见胶囊下缘距任务栏上沿 24 逻辑像素（v0.3.0 起不再跟随输入光标）。
 8. **测试环境**：仓库当前工作树在 Orca worktree 分支，提交后已同步快进到主目录 `main`；测试期间运行过的 `smoke_target`/`equalcalc` 进程均已清理。
 9. **鼠标粘贴不追踪**：右键菜单/编辑菜单里的「粘贴」与鼠标中键粘贴不产生键盘事件，无法进入输入缓冲（不引入剪贴板监听大改）；仅键盘 `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` 参与追踪。
 
@@ -320,4 +321,4 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
 | v0.2.1 | 2026-12-28 | 修复键盘粘贴不参与输入追踪：识别 `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` 按下，不再清空缓冲，`PostMessage(WM_APP+5)` 通知宿主窗口在钩子回调外读取 `CF_UNICODETEXT` 送入 tracker（带重试、拿不到文本静默忽略、不改剪贴板）；裸 Ctrl 按下不再清空缓冲（其余 Ctrl/Alt/Win 组合行为不变），粘贴前输入保留（`12+`+粘贴 `111`+`*6=` → 678）；粘贴文本 `=` 只作边界不触发、换行保留最后一行、Tab 记空格；自身注入（EQCL 标记）仍被忽略不误判；补 tracker 纯逻辑单测 8 项与冒烟粘贴链路用例（Ctrl+V / Shift+Insert / 前缀保留），README 记录鼠标粘贴等已知限制 |
 | v0.2.2 | 2026-12-28 | 修复微信/Kettu 等自绘与 Electron 聊天输入框里气泡回退到鼠标附近的问题：光标获取改为多源链（MSAA OBJID_CARET（约 15ms，随输入实时、Chromium/Electron 实测像素级）→ UIA TextPattern2/TextPattern（原生 provider）→ MSAA accFocus 几何估算（微信：accValue 文本 + 面板矩形估算文本末光标，近似定位）），OBJID_CARET 前置 `WM_GETOBJECT(OBJID_CLIENT)` 轻推保证首次弹泡也能激活 Chromium renderer 无障碍；系统插入符→多源链→鼠标→右下四级回退保持不变；补 uia.rs 纯逻辑单测 3 项（宽度估算/换行/估算几何），README 记录微信近似定位与首个气泡激活延迟等已知限制 |
 | v0.2.3 | 2026-12-28 | 修复微信 4.x 输入框气泡纵向漂移约一整个输入框高的问题：实测确认 accFocus TEXT 对象的 accLocation 是输入框编辑 viewport 本身（v0.2.2 误当作聊天面板、把光标钉在面板底部），文字从 viewport 左上角排版；重写几何估算模型（左内边距 3px / 行高 20px / ASCII 8px、`=` 10px、`.` 4px、CJK 14px / 内宽 = viewport 宽 −8px 自动换行 / 显式换行与尾随换行 / 滚动钉底），常量按 96 DPI 实测并经 `GetDpiForWindow` 按目标窗口 DPI 缩放；矩形形态守卫（宽 ≥200、高 40..600）；微信实机定位误差收敛到单行 ≤5px / 末行文字下方 5px（旧版 ~260px 漂移）；记事本/Kettu 路径回归通过；单测 54→57（uia 几何单测重写扩充），README 记录 SendKeys journal playback 不走 LL 钩子等实测结论 |
-| v0.3.0 | 2026-12-29 | 气泡定位做减法：删除整套光标定位链（系统插入符 `GetGUIThreadInfo`、UIA TextPattern、MSAA `OBJID_CARET`/`accFocus` 几何估算、鼠标与活动窗口右下回退，`src/win/uia.rs` 整文件删除），不再有跨进程 COM 查询与等待；气泡固定显示在前台窗口所在显示器工作区**水平居中、下缘距任务栏上沿 24 逻辑像素**（按显示器 DPI 缩放，超尺寸时工作区夹紧）；`Cargo.toml` 移除 `Win32_System_Com`/`Win32_System_Ole`/`Win32_System_Variant` feature（不再需要），单测 57→53（删 uia 8 项，新增固定位置纯函数 4 项），渲染/动画/超时/主题/DPI/托盘/钩子/insert/calc/tracker 全部不变 |
+| v0.3.0 | 2026-12-29 | 气泡定位做减法：删除整套光标定位链（系统插入符 `GetGUIThreadInfo`、UIA TextPattern、MSAA `OBJID_CARET`/`accFocus` 几何估算、鼠标与活动窗口右下回退，`src/win/uia.rs` 整文件删除），不再有跨进程 COM 查询与等待；气泡固定显示在前台窗口所在显示器工作区**水平居中、可见胶囊下缘距任务栏上沿 24 逻辑像素**（按显示器 DPI 缩放，超尺寸时工作区夹紧；窗口随胶囊平移，含阴影外框下缘再低一个阴影边距）；`Cargo.toml` 移除 `Win32_System_Com`/`Win32_System_Ole`/`Win32_System_Variant` feature（不再需要），单测 57→53（删 uia 8 项，新增固定位置纯函数 4 项），渲染/动画/超时/主题/DPI/托盘/钩子/insert/calc/tracker 全部不变 |
