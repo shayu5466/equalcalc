@@ -464,11 +464,13 @@ impl Bubble {
                     }
                 }
             }
-            // Self-drawn editors (Chrome/Edge/VSCode/Electron) expose no Win32
-            // caret: ask UI Automation for the focused element's caret range
-            // (bounded wait, any failure silently falls through).
+            // Self-drawn editors (Chrome/Edge/VSCode/Electron/Qt) expose no
+            // Win32 caret: ask the caret worker chain (UIA TextPattern on
+            // the focused element, then MSAA OBJID_CARET for Chromium/
+            // Electron, then the Qt chat-editor geometry estimate; bounded
+            // wait, any failure silently falls through).
             if caret_rect.is_none() {
-                caret_rect = uia::focused_caret_rect();
+                caret_rect = uia::focused_caret_rect(fg);
             }
             let mut caret_pt = POINT { x: 0, y: 0 };
             if let Some(cr) = caret_rect {

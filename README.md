@@ -14,7 +14,7 @@
 - **平台**：Windows 10 / 11 x64（Per-Monitor V2 DPI 感知）
 - **语言**：Rust（edition 2021），原生 Win32 API + Direct2D / DirectWrite；无 WebView / 重型 GUI 框架
 - **依赖**：`windows`（Win32 API）、`windows-numerics`（D2D 向量类型，随 `windows` 一起的轻量纯数学 crate）；十进制运算为自研定长 `i128` 实现，未引入第三方大数/十进制库
-- **状态**：v0.2.1 键盘粘贴参与输入追踪修复完成，已单测 + 实机冒烟 + 实机验证（2026-12-28）
+- **状态**：v0.2.2 微信/Kettu 等自绘输入框定位修复完成，已单测 + 实机冒烟 + 实机定位验证（2026-12-28）
 - **产物**：单 exe，`target/release/equalcalc.exe`（约 185 KB，无外部资源文件；运行时使用系统自带 d2d1.dll / dwrite.dll）
 
 ## 快速使用
@@ -105,8 +105,12 @@ cargo build --release
 - 宽度按结果文本自动测量，最大约 320px；超长结果用字符级省略号截断。
 - 主题跟随系统：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`；`WM_SETTINGCHANGE` / `WM_DPICHANGED` 时重绘。
 - 动画：出现约 150ms 淡入 + 2px 上浮（15ms 定时器逐帧更新常量 alpha 与 y 偏移）；读取 `SPI_GETCLIENTAREAANIMATION`，系统关闭动画（减少动画）时直接显示终态。
-- 位置（三级链）：① 前台线程系统插入符（`GetGUIThreadInfo` + `ClientToScreen`）或 UI Automation 光标——水平对齐光标处（`x = caret.left`，即输入 `=` 后光标位置），垂直位于光标底部下方约 5 逻辑 px（空间不足放上方），按目标显示器工作区裁剪；② 取不到时鼠标附近；③ 再退到活动窗口右下。支持多显示器/DPI。
-- UI Automation 光标获取（自绘编辑器无 `hwndCaret`：Chrome/Edge/VSCode/Electron）：优先 `IUIAutomationTextPattern2::GetCaretRange` 的 bounding rect，矩形缺失/退化时降级 `TextPattern::GetSelection`（v2/v1）首 range 的矩形（collapsed selection 即光标位置）；跨进程 COM 查询在专用 MTA 工作线程执行，主线程最多等待约 120ms（≤150ms 预算），任何失败/超时静默降级，不 panic 不卡 UI 线程。
+- 位置（四级链）：① 前台线程系统插入符（`GetGUIThreadInfo` + `ClientToScreen`）；② 自绘编辑器光标 worker（见下，UIA/MSAA 多源，Chrome/Edge/VSCode/Electron/Qt 聊天输入框也能从等号后光标处弹出）；③ 取不到时鼠标附近；④ 再退到活动窗口右下。② 的水平对齐光标处（`x = caret.left`，即输入 `=` 后光标位置），垂直位于光标底部下方约 5 逻辑 px（空间不足放上方），按目标显示器工作区裁剪。
+- 自绘编辑器光标获取（UIA + MSAA 多源链，单一 MTA 工作线程，主线程最多等待约 120ms，任何失败/超时静默降级，不 panic 不卡 UI 线程），按序尝试、首个命中即用：
+  1. **MSAA `OBJID_CARET`**（约 15ms）：`WM_GETOBJECT(OBJID_CLIENT)` 轻推激活 Chromium renderer 无障碍后，`AccessibleObjectFromWindow(fg, OBJID_CARET)` 返回的 caret 对象 `accLocation` 即屏幕坐标光标矩形（实测 Kettu/Electron 光标矩形随输入实时移动；本机微信返回零矩形、自然跳过）。Chromium/Electron 的 UIA MSAA 桥查询同一窗口可达约 200ms（超 120ms 预算），因此把这条最快的路径放在链首。
+  2. **UI Automation TextPattern**：`TextPattern2::GetCaretRange` 的 bounding rect，矩形缺失/退化时降级 `TextPattern::GetSelection`（v2/v1）首 range 的矩形（collapsed selection 即光标位置；Win11 记事本 RichEdit、Edge 地址栏等原生 UIA provider 走这条）。
+  3. **MSAA `accFocus` 几何估算**（Qt 聊天输入框，如微信）：`accFocus` 下钻到焦点 TEXT 输入对象，`accValue`（输入框实时文本）+ `accLocation`（聊天面板矩形）→ 光标估算在面板底部输入条内「文本末尾」处（行高 22px、字符宽 9px、内边距 12px 的布局启发式，纯函数单测覆盖）。**近似定位**：水平为估算文本宽度（约 ±30px 误差，垂直为输入条底线；微信输入框无 IA2 Text 接口、不响应 OBJID_CARET 也无系统插入符，这是唯一可行来源）。
+  - 首次在某 Chromium/Electron 窗口弹泡时 renderer 无障碍可能尚未激活完成，该次按鼠标附近回退；激活后（含日常使用中已激活的应用）后续气泡走 1 精确定位。
 - Per-Monitor V2：启动时 `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`，按目标显示器 `GetDpiForMonitor` 计算缩放，字体/圆角/阴影/尺寸均按物理像素重算。
 - 未使用 Win11 亚克力/模糊（分层窗口兼容性考虑），采用半透明底色 + 柔和阴影。
 
@@ -162,7 +166,7 @@ D:/my_code/[工具]等号计算/
 │   ├── main.rs                # 入口、单实例、消息循环、宿主窗口、托盘命令、轮询兜底
 │   └── win/
 │       ├── bubble.rs          # 分层窗口 + Direct2D/DirectWrite 渲染、单行结果胶囊、定位、动画、DPI/主题刷新
-│       ├── uia.rs             # UI Automation 光标获取（自绘编辑器，MTA 工作线程 + 有界超时）
+│       ├── uia.rs             # 自绘编辑器光标获取（多源链：MSAA OBJID_CARET → UIA TextPattern → Qt 几何估算，MTA 工作线程 + 有界超时）
 │       ├── hook.rs            # WH_KEYBOARD_LL / WH_MOUSE_LL / WinEvent 前台钩子 + IME 放行策略
 │       ├── insert.rs          # SendInput Unicode 插入 + 剪贴板回退（文本/文件列表保存恢复）
 │       ├── tray.rs            # 托盘图标绘制、气泡菜单、开机自启注册表读写
@@ -249,6 +253,20 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
   - 极端场景「宿主读剪贴板时目标应用恰好长时间锁住剪贴板」仅有 8×8ms 重试后静默忽略的代码路径，未人为实测；
   - PowerShell 侧 `FindWindow('EqualCalcBubble')` 在本机偶发查不到（Rust 冒烟驱动同一 API 正常），实机气泡可见性改以行为（空格吞键+插入）与像素差分佐证。
 
+### v0.2.2 验证记录（2026-12-28）
+
+- `cargo test`：**54 passed / 0 failed**（新增 uia.rs 纯逻辑单测 3 项：文本宽度估算（CJK 双宽）、换行末行宽度、微信面板→光标估算几何（含多行/超长/畸形矩形拒绝））；`cargo build --release` / `--examples` 成功。
+- 冒烟：**37 项 PASS / 2 项 FAIL**（`paste_shift_insert_lands` / `paste_shift_insert_inserts`：Shift+Insert 粘贴未落进 EDIT）。**同一用例在 v0.2.1 原始代码（99a0481）重建后同样失败**（stash 对比实测），排除本次回归：本机当晚环境性失败（昨记录 39 ALL PASS 时的环境不同）；Ctrl+V / 粘贴前缀等其他粘贴用例全部 PASS。
+- **定位链实机集成验证**（新 release + `--allow-injected` + `--demo` 演示触发，气泡走真实 `measure_caret` 定位链，探针读取气泡窗口矩形与 caret 矩形做数值对比）：
+  - **Kettu 聊天输入框（Electron/Chromium，OBJID_CARET 路径）**：MSAA caret 矩形 (1057,1180,1,22)，气泡 card 左缘 = **1057 == caret.left（像素级对齐）**、card 顶 = **1207 == caret.bottom(1202) + 5 gap**；探针另实测光标矩形随输入移动（1057→1079 跟随 3 个字符）。链路耗时约 15ms。
+  - **记事本（WinUI RichEdit，UIA 路径）**：无系统插入符，气泡 card 出现在空文档光标起点 (158,137) 正下方（top = caret.bottom + 5）；UIA TextPattern GetSelection collapsed 选区路径与 v0.2.0 行为一致。
+  - **微信（Qt，几何估算路径）**：探针实测链路数据（`accFocus` 下钻拿到焦点 TEXT 输入对象（FOCUSED 态）+ `accValue` 输入框实时文本 + `accLocation` 聊天面板矩形）全部可得，估算几何由单测覆盖；`--demo` 集成时当前会话输入框为空，gate 按设计拒绝空文本并回退鼠标（行为正确）。**未能做「有内容的端到端演示」**：本机云桌面环境下向微信窗口注入键盘事件不可靠（微信重获前台后线程无 Win32 焦点窗口，注入键被系统丢弃，与 equalcalc 无关），无法以注入方式向输入框放入 `3*4=` 文本；真实用户键入路径（用户实测气泡可弹出）下 `accValue` 非空、估算路径生效。
+- **探测记录（选型依据）**：微信（Qt51514QWindowIcon）输入框对象 QI IAccessible2/IAccessibleText 返回 E_NOINTERFACE（IA2 marshaling proxy `ia2comproxy.dll` 已注册，为服务端未实现）、OBJID_CARET 返回零矩形、无系统插入符，可用信息仅 `accValue`/`accLocation`；Kettu（Chrome_WidgetWin_1）IA2 QI 同样失败、UIA MSAA 桥焦点查询约 35–65ms 且 GetCaretRange/GetSelection 返回空矩形数组（总计可超 200ms 预算），而 OBJID_CARET 实时有效——由此确定「OBJID_CARET 先行、UIA 次之、几何估算兜底」的链序。
+- **未验证/限制（v0.2.2）**：
+  - 微信输入框估算定位的端到端实机演示（原因如上；组件级数据与几何单测已覆盖）；估算 x 误差约 ±30px；
+  - Kettu 焦点位于非聊天输入框（视图切换中）时 caret 矩形可能停留在旧编辑位置（Chromium caret 事件不主动失效），触发气泡的 `=` 输入必然发生在焦点输入框内，实际影响限于极端时序；
+  - 冒烟 2 项 Shift+Insert 环境性失败（见上）。
+
 ## 开发/测试用参数
 
 | 参数/环境变量 | 用途 |
@@ -267,7 +285,7 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
 4. **注入事件被忽略**：正常模式忽略所有 `LLKHF_INJECTED` 事件（包括某些屏幕键盘/自动化工具/远程控制注入），这类输入不会触发气泡。
 5. **`x` 规则**：仅小写 `x` 在两侧均为操作数（数字、`)`、`%`）时当乘号；大写 `X` 或其它位置按边界处理；`x(` 不当作乘法。
 6. **括号/长度/范围**：超过 128 字符、32 层括号或结果 > `1e15` 报错；不支持隐式乘法、函数、科学计数法。
-7. **气泡外观**：未做 Win11 亚克力模糊；单行结果胶囊 + 半透明底色 + 多层柔和阴影，无强调色；成功与错误仅结果文字不同（错误统一 `null`）。UIA 光标定位依赖目标应用的 UIA provider 质量（Chromium 系编辑器实测可用），provider 响应慢时最多引入约 120ms 等待后降级为鼠标附近定位。
+7. **气泡外观**：未做 Win11 亚克力模糊；单行结果胶囊 + 半透明底色 + 多层柔和阴影，无强调色；成功与错误仅结果文字不同（错误统一 `null`）。自绘编辑器光标定位依赖目标应用的无障碍质量（多源链：MSAA OBJID_CARET / UIA TextPattern / MSAA 几何估算），provider 响应慢时最多引入约 120ms 等待后降级为鼠标附近定位；微信的估算定位为近似值（约 ±30px，见第 5 节）；在从未激活过无障碍的 Chromium/Electron 应用内的第一个气泡会按鼠标附近回退。
 8. **测试环境**：仓库当前工作树在 Orca worktree 分支，提交后已同步快进到主目录 `main`；测试期间运行过的 `smoke_target`/`equalcalc` 进程均已清理。
 9. **鼠标粘贴不追踪**：右键菜单/编辑菜单里的「粘贴」与鼠标中键粘贴不产生键盘事件，无法进入输入缓冲（不引入剪贴板监听大改）；仅键盘 `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` 参与追踪。
 
@@ -279,3 +297,4 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
 | v0.1.1 | 2026-12-28 | 气泡改版：中性灰阶双行卡片（上原算式 / 下紧凑结果胶囊），成功与错误同版式同配色、错误胶囊统一 `null`，移除徽标/提示文案/强调色；更新单测断言、冒烟说明、README 与实机截图 |
 | v0.2.0 | 2026-12-28 | 气泡改版：单行极简结果胶囊（按 HTML 设计稿：高 28 / padding 10 / 圆角 8 / 13px 字重 500 tabular-nums / 柔和阴影 0 4px 12px / hover 换底色 / 首次「空格」提示仅进程内一次 / 150ms 淡入 + 2px 上浮），去除原算式行；定位新增 UI Automation 光标获取（TextPattern2::GetCaretRange → GetSelection 降级，MTA 工作线程 + 约 120ms 有界超时），自绘编辑器（Chrome/Edge/VSCode/Electron）也能从等号后光标处弹出，插入符下方 gap 由 8 收紧到 5 逻辑 px；错误与成功同版式（`null`）；补单测（调色板色值、单行布局、首次提示一次、UIA 消毒/有界性），README 与截图更新 |
 | v0.2.1 | 2026-12-28 | 修复键盘粘贴不参与输入追踪：识别 `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` 按下，不再清空缓冲，`PostMessage(WM_APP+5)` 通知宿主窗口在钩子回调外读取 `CF_UNICODETEXT` 送入 tracker（带重试、拿不到文本静默忽略、不改剪贴板）；裸 Ctrl 按下不再清空缓冲（其余 Ctrl/Alt/Win 组合行为不变），粘贴前输入保留（`12+`+粘贴 `111`+`*6=` → 678）；粘贴文本 `=` 只作边界不触发、换行保留最后一行、Tab 记空格；自身注入（EQCL 标记）仍被忽略不误判；补 tracker 纯逻辑单测 8 项与冒烟粘贴链路用例（Ctrl+V / Shift+Insert / 前缀保留），README 记录鼠标粘贴等已知限制 |
+| v0.2.2 | 2026-12-28 | 修复微信/Kettu 等自绘与 Electron 聊天输入框里气泡回退到鼠标附近的问题：光标获取改为多源链（MSAA OBJID_CARET（约 15ms，随输入实时、Chromium/Electron 实测像素级）→ UIA TextPattern2/TextPattern（原生 provider）→ MSAA accFocus 几何估算（微信：accValue 文本 + 面板矩形估算文本末光标，近似定位）），OBJID_CARET 前置 `WM_GETOBJECT(OBJID_CLIENT)` 轻推保证首次弹泡也能激活 Chromium renderer 无障碍；系统插入符→多源链→鼠标→右下四级回退保持不变；补 uia.rs 纯逻辑单测 3 项（宽度估算/换行/估算几何），README 记录微信近似定位与首个气泡激活延迟等已知限制 |
