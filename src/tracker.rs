@@ -190,6 +190,38 @@ impl Session {
         t
     }
 
+    /// Keyboard paste (Ctrl+V / Ctrl+Shift+V / Shift+Insert): feed pasted text into
+    /// the buffer as if it were typed, with paste-specific semantics:
+    /// - An active bubble is closed first (no insert), then the text becomes the new
+    ///   buffer content, like any other continuing input.
+    /// - Printable characters are appended like `Event::Char`, except that `=` never
+    ///   triggers evaluation here; a pasted `=` only acts as a backtrack boundary later.
+    /// - `\r` / `\n` clear the buffer like a typed Enter (only the last line is kept);
+    ///   `\t` is appended as a space like a typed Tab; other control characters are
+    ///   skipped (typed input cannot produce them).
+    /// - The 128-char rolling buffer and the "expression too long" rule apply as with
+    ///   typed input.
+    /// - Empty text does nothing.
+    pub fn on_paste(&mut self, text: &str) -> Transition {
+        let mut t = Transition::empty();
+        if text.is_empty() {
+            return t;
+        }
+        if self.bubble.is_some() {
+            self.close_and_clear(&mut t);
+        }
+        for c in text.chars() {
+            match c {
+                '\r' | '\n' => self.clear_buffer(),
+                '\t' => self.push(' '),
+                c if c.is_control() => {}
+                c => self.push(c),
+            }
+        }
+        t.pass = true;
+        t
+    }
+
     /// 按空格或点击气泡：成功则取出结果并关闭清空，错误只关闭清空。
     fn activate(&mut self, t: &mut Transition) {
         if let Some(payload) = self.bubble.take() {
@@ -516,5 +548,120 @@ mod tests {
             assert_eq!(s.bubble(), Some(error(msg)), "输入 {input}");
             assert_eq!(out.last().unwrap().show, Some(error(msg)));
         }
+    }
+
+    #[test]
+    fn paste_then_multiplies() {
+        // Paste 111, then type ×6= -> 666
+        let mut s = Session::new();
+        let t = s.on_paste("111");
+        assert!(t.pass && !t.hide && t.show.is_none());
+        let mut out = Vec::new();
+        feed(&mut s, "×6=", &mut out);
+        assert_eq!(s.bubble(), Some(success("666")));
+
+        // Paste 111, then type *6= -> 666
+        let mut s = Session::new();
+        s.on_paste("111");
+        let mut out = Vec::new();
+        feed(&mut s, "*6=", &mut out);
+        assert_eq!(s.bubble(), Some(success("666")));
+    }
+
+    #[test]
+    fn paste_keeps_typed_prefix() {
+        // Type 12+, paste 111, then type *6= -> 678
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "12+", &mut out);
+        s.on_paste("111");
+        feed(&mut s, "*6=", &mut out);
+        assert_eq!(s.bubble(), Some(success("678")));
+    }
+
+    #[test]
+    fn paste_equals_never_triggers() {
+        let mut s = Session::new();
+        let t = s.on_paste("3*4=");
+        assert!(t.show.is_none() && !t.hide, "pasting = must not show a bubble");
+        assert!(!s.is_bubble_active());
+        assert_eq!(s.buffer(), &['3', '*', '4', '=']);
+        // The pasted '=' is a plain boundary: a following '=' backtracks to nothing.
+        let t = s.on_event(Event::Char('='));
+        assert!(t.show.is_none());
+        // Backtracking after a pasted '=' uses only what follows it.
+        let mut s = Session::new();
+        s.on_paste("12=34");
+        let t = s.on_event(Event::Char('='));
+        assert_eq!(t.show, Some(success("34")));
+    }
+
+    #[test]
+    fn paste_newline_keeps_last_line() {
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "12+", &mut out);
+        s.on_paste("111\n222");
+        assert_eq!(s.buffer(), &['2', '2', '2']);
+        feed(&mut s, "*2=", &mut out);
+        assert_eq!(s.bubble(), Some(success("444")));
+
+        // CRLF is treated as a single boundary.
+        let mut s = Session::new();
+        s.on_paste("5\r\n6");
+        assert_eq!(s.buffer(), &['6']);
+    }
+
+    #[test]
+    fn paste_tab_becomes_space_other_controls_skipped() {
+        let mut s = Session::new();
+        s.on_paste("1\t2\u{0001}3");
+        assert_eq!(s.buffer(), &['1', ' ', '2', '3']);
+    }
+
+    #[test]
+    fn paste_empty_is_noop() {
+        let mut s = Session::new();
+        let t = s.on_paste("");
+        assert_eq!(t, Transition::empty());
+        assert!(s.buffer().is_empty());
+
+        // An empty paste must not disturb an active bubble either.
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "3*4=", &mut out);
+        let t = s.on_paste("");
+        assert_eq!(t, Transition::empty());
+        assert_eq!(s.bubble(), Some(success("12")));
+    }
+
+    #[test]
+    fn paste_closes_active_bubble_without_insert() {
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "3*4=", &mut out);
+        let t = s.on_paste("5");
+        assert!(t.hide && t.insert.is_none() && t.show.is_none());
+        assert!(!s.is_bubble_active());
+        assert_eq!(s.buffer(), &['5']);
+        let t = s.on_event(Event::Char('='));
+        assert_eq!(t.show, Some(success("5")));
+    }
+
+    #[test]
+    fn paste_respects_128_limit() {
+        let mut s = Session::new();
+        let long: String = std::iter::repeat('1').take(200).collect();
+        s.on_paste(&long);
+        assert_eq!(s.buffer().len(), 128);
+        let t = s.on_event(Event::Char('='));
+        assert_eq!(t.show, Some(error("表达式过长")));
+        // A trailing newline resets the buffer, so the tail alone is evaluable.
+        let with_nl = format!("{long}\n7");
+        let mut s = Session::new();
+        s.on_paste(&with_nl);
+        assert_eq!(s.buffer(), &['7']);
+        let t = s.on_event(Event::Char('='));
+        assert_eq!(t.show, Some(success("7")));
     }
 }

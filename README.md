@@ -14,7 +14,7 @@
 - **平台**：Windows 10 / 11 x64（Per-Monitor V2 DPI 感知）
 - **语言**：Rust（edition 2021），原生 Win32 API + Direct2D / DirectWrite；无 WebView / 重型 GUI 框架
 - **依赖**：`windows`（Win32 API）、`windows-numerics`（D2D 向量类型，随 `windows` 一起的轻量纯数学 crate）；十进制运算为自研定长 `i128` 实现，未引入第三方大数/十进制库
-- **状态**：v0.2.0 单行胶囊气泡 + UIA 光标定位完成，已单测 + 实机冒烟 + 实机截图（2026-12-28）
+- **状态**：v0.2.1 键盘粘贴参与输入追踪修复完成，已单测 + 实机冒烟 + 实机验证（2026-12-28）
 - **产物**：单 exe，`target/release/equalcalc.exe`（约 185 KB，无外部资源文件；运行时使用系统自带 d2d1.dll / dwrite.dll）
 
 ## 快速使用
@@ -55,6 +55,7 @@ cargo build --release
 
 - 全局低层键盘钩子（`WH_KEYBOARD_LL`）检测到字符 `=` 时触发；`=` 本身始终透传给目标应用。
 - 忽略 `Ctrl/Alt/Win` 组合键；忽略 `LLKHF_INJECTED` 注入事件（`--allow-injected` 仅用于自动化冒烟，见下）。
+- **键盘粘贴参与回溯**：`Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` 粘贴的剪贴板文本像手敲一样进入输入缓冲（钩子不清空缓冲、放行按键，剪贴板在钩子回调外的宿主窗口里读取、内容不被修改）；粘贴前已输入的表达式保留：手敲 `12+` → 粘贴 `111` → 敲 `*6=` → `678`；粘贴 `111` → 敲 `×6=` → `666`。粘贴文本里的 `=` 只作回溯边界、不触发气泡；换行只保留最后一行；Tab 记为空格；其他控制字符忽略；空/非文本剪贴板无副作用。
 - 从 `=` 左侧回溯连续字符：`0-9 . + - * / ( ) % ^`、`**`、`×`、`x`、空格/制表符（解析前忽略）；其他字符（包括字母、换行等）作为边界停止回溯。
   - `abc3*4=` → 回溯到 `3*4` → `12`；`foo(1+2)=` → `(1+2)` → `3`；`3 * 4 =` → `12`。
   - `x` 只有两侧（忽略空白后）都是操作数（数字、`)`、`%`）时才当乘号，否则作为边界：`2x3=`=6、`box3*4=`=12；`x` 两侧不完整（如 `2x=`）不弹气泡。
@@ -81,8 +82,10 @@ cargo build --release
 | 输入/事件 | 缓冲与气泡行为 |
 |---|---|
 | 可打印字符 | 追加到缓冲；`=` 触发回溯求值（不把 `=` 存入缓冲） |
+| 键盘粘贴（`Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert`） | 剪贴板文本按手敲语义进缓冲（`=` 只作边界不触发、换行只保留最后一行、Tab 记为空格、其他控制字符忽略）；粘贴前缓冲保留；气泡激活时先关闭旧气泡（不插入），粘贴文本成为新缓冲；按键放行、剪贴板不被修改；受 128 字符滚动缓冲约束 |
 | 退格 | 删除缓冲末字符 |
-| 方向键、Home/End、PgUp/PgDn、Delete、Insert、Enter、Tab（气泡激活时）、Esc、Ctrl/Alt/Win、鼠标点击、前台窗口切换、失焦 | 清空缓冲并关闭气泡；按键正常放行 |
+| 方向键、Home/End、PgUp/PgDn、Delete、Insert（单按）、Enter、Tab（气泡激活时）、Esc、Alt/Win（按下即清空）、Ctrl/Alt/Win 与其他按键的组合、鼠标点击、前台窗口切换、失焦 | 清空缓冲并关闭气泡；按键正常放行 |
+| 裸按 Ctrl（不按其他键） | 不清空缓冲直接放行（Ctrl 可能是 `Ctrl+V` 粘贴前缀；随后的组合字符键按下时会清空，`Ctrl+C` 等行为不变） |
 | 气泡激活期间按空格 | 吞掉空格（连同 keyup）：成功 → 插入结果并关闭；错误 → 只关闭；均清空缓冲 |
 | 气泡激活期间左键点击气泡 | 成功 → 插入并关闭；错误 → 只关闭；不抢目标窗口焦点；均清空缓冲 |
 | 气泡激活期间按其他键 | 关闭气泡、清空缓冲、按键正常放行（字母/数字作为新输入继续跟踪） |
@@ -183,21 +186,23 @@ cargo build --release --example smoke_target --example smoke_driver
 
 ### 单元测试（`cargo test`）
 
-- `calc::tests` / `decimal::tests` / `tracker::tests`：共 33 个，覆盖任务书全部算式（`3*4=`、`abc3*4=`、`2*3*4=`、`(2+3)*4=`、`0.1+0.2=`、`1/3=`、`2^3=`、`2**3=`、`2×3=`、`2x3=`、`50%=`、`100*50%=`、`3 * 4 =`、`box3*4=`、`-5=`、`2*-3=`、`2^0.5=`、`2^-1=`）、非法输入（`abc=`、`1/0=`、`3+=`、`(-1)^0.5=`、括号不匹配、超长、`9999999999^99=` 溢出且 <100ms 返回）、优先级/舍入/上限、状态机退格/清空/连续 `=`/气泡期间字母/Esc/空格/点击的成功与错误分支。
+- `calc::tests` / `decimal::tests` / `tracker::tests`：共 41 个，覆盖任务书全部算式（`3*4=`、`abc3*4=`、`2*3*4=`、`(2+3)*4=`、`0.1+0.2=`、`1/3=`、`2^3=`、`2**3=`、`2×3=`、`2x3=`、`50%=`、`100*50%=`、`3 * 4 =`、`box3*4=`、`-5=`、`2*-3=`、`2^0.5=`、`2^-1=`）、非法输入（`abc=`、`1/0=`、`3+=`、`(-1)^0.5=`、括号不匹配、超长、`9999999999^99=` 溢出且 <100ms 返回）、优先级/舍入/上限、状态机退格/清空/连续 `=`/气泡期间字母/Esc/空格/点击的成功与错误分支，以及键盘粘贴纯逻辑（粘贴 `111` + `×6=`/`*6=`、`12+`+粘贴+`*6=`、粘贴 `=` 不触发、换行保留最后一行、Tab 记空格、控制字符跳过、空粘贴无副作用、气泡激活时粘贴先关闭不插入、128 字符上限）。
 - `win::bubble::tests`：5 个，覆盖深/浅设计稿调色板色值（bg/border/text/hover/hint/shadow 逐项断言）、hover 与常态底色不同、单行胶囊布局尺寸（高 28、padding 10、提示宽度、DPI 缩放、最大 320 截断）、首次「空格」提示进程内只出现一次、错误结果精确为 `null`。
 - `win::uia::tests`：2 个，覆盖光标矩形消毒（拒绝离屏/超高/反转矩形、零宽加宽）与 UIA 查询有界不 panic（<500ms 守卫）。
-- `tests/acceptance.rs`：3 个公共 API 验收测试（19 条合法算式 + 全部非法用例 + 状态机分支），与单测一起 **43 passed / 0 failed**。
+- `tests/acceptance.rs`：3 个公共 API 验收测试（19 条合法算式 + 全部非法用例 + 状态机分支），与单测一起 **51 passed / 0 failed**。
 
 ### 实机冒烟（自动，使用目标 EDIT 窗口）
 
 ```powershell
-# 普通美式键盘布局：31 项全 PASS（含单实例、插入、错误分支、点击气泡、焦点保持、优雅退出）
+# 普通美式键盘布局：39 项全 PASS（含单实例、插入、错误分支、点击气泡、焦点保持、
+# 键盘粘贴 Ctrl+V / Shift+Insert 链路、优雅退出）
 .\target\release\examples\smoke_driver.exe .\target\release\examples\smoke_target.exe .\target\release\equalcalc.exe
 
-# 中文输入法布局（0804）+ 模拟 Shift 切英文模式：31 项全 PASS
+# 中文输入法布局（0804）+ 模拟 Shift 切英文模式：39 项全 PASS
 $env:SMOKE_ZH_EN=1; .\target\release\examples\smoke_driver.exe .\target\release\examples\smoke_target.exe .\target\release\equalcalc.exe
 
-# 强制剪贴板回退，并验证原文本+文件列表被恢复：34 项全 PASS
+# 强制剪贴板回退，并验证原文本+文件列表被恢复：42 项全 PASS
+# （粘贴用例会临时覆盖剪贴板，结束后按需恢复哨兵再验证恢复断言）
 $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD_FILES=1
 .\target\release\examples\smoke_driver.exe .\target\release\examples\smoke_target.exe .\target\release\equalcalc.exe
 
@@ -234,6 +239,16 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
   - 网页内 `<input>` 等渲染器文本框：Chromium 默认不激活 renderer accessibility，`GetFocusedElement` 返回 WebView 外壳（无 TextPattern）→ 回退鼠标定位；地址栏 omnibox 为原生 UI 控件不受此限；
   - UIA 查询超时（120ms）未在「目标应用挂起」的人为极端场景下实测（代码路径为静默降级，单测覆盖有界性）。
 
+### v0.2.1 验证记录（2026-12-28）
+
+- `cargo test`：**51 passed / 0 failed**（新增 tracker 粘贴纯逻辑单测 8 项）；`cargo build --release` / `--examples` 成功。
+- 冒烟（干净全量重建产物）：普通 **39 项 ALL PASS**；中文布局英文模式（`SMOKE_ZH_EN=1`）**39 项 ALL PASS**；剪贴板回退 + 文本/文件列表恢复（`EQUALCALC_FORCE_CLIPBOARD=1` + `EQUALCALC_TEST_CLIPBOARD*`）**42 项 ALL PASS**。粘贴用例覆盖真实钩子链路：Ctrl+V 粘贴 `111` + 手敲 `*6=` → 插入 `666`；手敲 `12+` + 粘贴 `111` + `*6=` → `678`；Shift+Insert 粘贴 `7` + `*3=` → `21`。曾出现一次冒烟大面积 FAIL，根因是**路径含 `[工具]` 方括号导致 cargo fingerprint 误判 fresh、增量构建产出陈旧混合二进制**；`cargo clean` 干净全量重建后稳定全过（构建时如复现可 clean 一次）。
+- **记事本实机验证**（Win11 Store 版记事本，云桌面注入键盘 + `--allow-injected`，`SendKeys` 模拟真实输入）：剪贴板 `111` → Ctrl+V → 手敲 `*6=` → 空格 → 记事本内容 `111*6=666`；剪贴板 `7` → Shift+Insert → 手敲 `*3=` → 空格 → `7*3=21`；手敲 `12+` → 粘贴 `111` → `*6=` → 空格 → `12+111*6=678`（`12` 的 `2` 曾被云桌面 SendKeys 偶发丢键一次，非 equalcalc 行为，重跑稳定）。气泡视觉以像素差分取证：气泡显示 vs Esc 关闭两帧差分区域 81×51，位于记事本光标附近，与胶囊（28 高 + 阴影边距）+ 首次「空格」提示尺寸吻合。
+- **未验证/限制（v0.2.1）**：
+  - 鼠标右键菜单/编辑菜单「粘贴」与中键粘贴不追踪（见已知限制第 9 条）；
+  - 极端场景「宿主读剪贴板时目标应用恰好长时间锁住剪贴板」仅有 8×8ms 重试后静默忽略的代码路径，未人为实测；
+  - PowerShell 侧 `FindWindow('EqualCalcBubble')` 在本机偶发查不到（Rust 冒烟驱动同一 API 正常），实机气泡可见性改以行为（空格吞键+插入）与像素差分佐证。
+
 ## 开发/测试用参数
 
 | 参数/环境变量 | 用途 |
@@ -254,6 +269,7 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
 6. **括号/长度/范围**：超过 128 字符、32 层括号或结果 > `1e15` 报错；不支持隐式乘法、函数、科学计数法。
 7. **气泡外观**：未做 Win11 亚克力模糊；单行结果胶囊 + 半透明底色 + 多层柔和阴影，无强调色；成功与错误仅结果文字不同（错误统一 `null`）。UIA 光标定位依赖目标应用的 UIA provider 质量（Chromium 系编辑器实测可用），provider 响应慢时最多引入约 120ms 等待后降级为鼠标附近定位。
 8. **测试环境**：仓库当前工作树在 Orca worktree 分支，提交后已同步快进到主目录 `main`；测试期间运行过的 `smoke_target`/`equalcalc` 进程均已清理。
+9. **鼠标粘贴不追踪**：右键菜单/编辑菜单里的「粘贴」与鼠标中键粘贴不产生键盘事件，无法进入输入缓冲（不引入剪贴板监听大改）；仅键盘 `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` 参与追踪。
 
 ## 版本历史
 
@@ -262,3 +278,4 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
 | v0.1.0 | 2026-12-28 | 首版：表达式解析/十进制求值、输入状态机、分层气泡（D2D/DWrite、深浅主题、DPI、动画、省略号）、全局键盘/鼠标/前台钩子、SendInput+剪贴板回退插入、托盘菜单/开机自启、单实例、--demo、单测+验收+自动冒烟与资源压力测试、README 与截图 |
 | v0.1.1 | 2026-12-28 | 气泡改版：中性灰阶双行卡片（上原算式 / 下紧凑结果胶囊），成功与错误同版式同配色、错误胶囊统一 `null`，移除徽标/提示文案/强调色；更新单测断言、冒烟说明、README 与实机截图 |
 | v0.2.0 | 2026-12-28 | 气泡改版：单行极简结果胶囊（按 HTML 设计稿：高 28 / padding 10 / 圆角 8 / 13px 字重 500 tabular-nums / 柔和阴影 0 4px 12px / hover 换底色 / 首次「空格」提示仅进程内一次 / 150ms 淡入 + 2px 上浮），去除原算式行；定位新增 UI Automation 光标获取（TextPattern2::GetCaretRange → GetSelection 降级，MTA 工作线程 + 约 120ms 有界超时），自绘编辑器（Chrome/Edge/VSCode/Electron）也能从等号后光标处弹出，插入符下方 gap 由 8 收紧到 5 逻辑 px；错误与成功同版式（`null`）；补单测（调色板色值、单行布局、首次提示一次、UIA 消毒/有界性），README 与截图更新 |
+| v0.2.1 | 2026-12-28 | 修复键盘粘贴不参与输入追踪：识别 `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` 按下，不再清空缓冲，`PostMessage(WM_APP+5)` 通知宿主窗口在钩子回调外读取 `CF_UNICODETEXT` 送入 tracker（带重试、拿不到文本静默忽略、不改剪贴板）；裸 Ctrl 按下不再清空缓冲（其余 Ctrl/Alt/Win 组合行为不变），粘贴前输入保留（`12+`+粘贴 `111`+`*6=` → 678）；粘贴文本 `=` 只作边界不触发、换行保留最后一行、Tab 记空格；自身注入（EQCL 标记）仍被忽略不误判；补 tracker 纯逻辑单测 8 项与冒烟粘贴链路用例（Ctrl+V / Shift+Insert / 前缀保留），README 记录鼠标粘贴等已知限制 |

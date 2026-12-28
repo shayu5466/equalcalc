@@ -48,6 +48,26 @@ fn open_clipboard_retry() -> bool {
     false
 }
 
+/// Lock a `CF_UNICODETEXT` clipboard handle and copy its NUL-terminated UTF-16 content.
+unsafe fn read_global_utf16(handle: HANDLE) -> Option<Vec<u16>> {
+    let hg = HGLOBAL(handle.0);
+    let ptr = GlobalLock(hg) as *const u16;
+    if ptr.is_null() {
+        return None;
+    }
+    let units = GlobalSize(hg) / 2;
+    let mut v = Vec::new();
+    for i in 0..units {
+        let c = *ptr.add(i);
+        if c == 0 {
+            break;
+        }
+        v.push(c);
+    }
+    let _ = GlobalUnlock(hg);
+    Some(v)
+}
+
 unsafe fn read_clipboard() -> Option<ClipboardBackup> {
     if !open_clipboard_retry() {
         return None;
@@ -55,22 +75,7 @@ unsafe fn read_clipboard() -> Option<ClipboardBackup> {
     let mut backup = ClipboardBackup::default();
     if IsClipboardFormatAvailable(CF_UNICODETEXT_U).is_ok() {
         if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_U) {
-            let hg = HGLOBAL(handle.0);
-            let ptr = GlobalLock(hg) as *const u16;
-            if !ptr.is_null() {
-                let bytes = GlobalSize(hg);
-                let units = bytes / 2;
-                let mut v = Vec::new();
-                for i in 0..units {
-                    let c = *ptr.add(i);
-                    if c == 0 {
-                        break;
-                    }
-                    v.push(c);
-                }
-                let _ = GlobalUnlock(hg);
-                backup.text = Some(v);
-            }
+            backup.text = read_global_utf16(handle);
         }
     }
     if IsClipboardFormatAvailable(CF_HDROP_U).is_ok() {
@@ -292,6 +297,27 @@ pub fn insert_text(app: &mut AppState, text: &str) -> bool {
         );
     }
     true
+}
+
+/// Read the current clipboard text (`CF_UNICODETEXT`) without modifying the clipboard.
+/// Returns None when the clipboard cannot be opened or holds no text; used by the host
+/// window to feed keyboard-pasted text into the tracker (never call this in the hook).
+pub fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if !open_clipboard_retry() {
+            return None;
+        }
+        let mut out = None;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT_U).is_ok() {
+            if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_U) {
+                if let Some(v) = read_global_utf16(handle) {
+                    out = Some(String::from_utf16_lossy(&v));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
 }
 
 /// 定时恢复剪贴板（由宿主窗口 WM_TIMER 调用）。

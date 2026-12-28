@@ -33,7 +33,8 @@ use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
     KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_ESCAPE, VK_SHIFT, VK_SPACE,
+    MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_INSERT,
+    VK_SHIFT, VK_SPACE, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
@@ -667,6 +668,52 @@ fn main() {
     send_vk(VK_SPACE.0);
     ms(400);
     pass!(edit_text(edit) == "3 * 4 =12", "spaces_inserts", format!("text={:?}", edit_text(edit)));
+
+    // 11) 键盘粘贴链路：剪贴板放 111，Ctrl+V 粘贴，手敲 *6= → 气泡 666，空格插入
+    set_edit_text(edit, "");
+    clipboard_set_text("111");
+    send_modified(VK_CONTROL.0, VK_V.0);
+    ms(300);
+    pass!(edit_text(edit) == "111", "paste_ctrl_v_lands", format!("text={:?}", edit_text(edit)));
+    type_text("*6=");
+    ms(250);
+    pass!(bubble_visible(), "paste_ctrl_v_bubble", format!("text={:?}", edit_text(edit)));
+    send_vk(VK_SPACE.0);
+    ms(450);
+    pass!(edit_text(edit) == "111*6=666", "paste_ctrl_v_inserts", format!("text={:?}", edit_text(edit)));
+
+    // 12) 粘贴保留粘贴前输入：手敲 12+ 再粘贴 111 再敲 *6= → 678
+    set_edit_text(edit, "");
+    type_text("12+");
+    clipboard_set_text("111");
+    send_modified(VK_CONTROL.0, VK_V.0);
+    ms(300);
+    type_text("*6=");
+    ms(250);
+    pass!(bubble_visible(), "paste_prefix_bubble", format!("text={:?}", edit_text(edit)));
+    send_vk(VK_SPACE.0);
+    ms(450);
+    pass!(edit_text(edit) == "12+111*6=678", "paste_prefix_inserts", format!("text={:?}", edit_text(edit)));
+
+    // 13) Shift+Insert 粘贴链路：剪贴板放 7，Shift+Insert，手敲 *3= → 21
+    set_edit_text(edit, "");
+    clipboard_set_text("7");
+    send_modified(VK_SHIFT.0, VK_INSERT.0);
+    ms(300);
+    pass!(edit_text(edit) == "7", "paste_shift_insert_lands", format!("text={:?}", edit_text(edit)));
+    type_text("*3=");
+    ms(250);
+    pass!(bubble_visible(), "paste_shift_insert_bubble", format!("text={:?}", edit_text(edit)));
+    send_vk(VK_SPACE.0);
+    ms(450);
+    pass!(edit_text(edit) == "7*3=21", "paste_shift_insert_inserts", format!("text={:?}", edit_text(edit)));
+
+    // 粘贴用例覆盖了剪贴板：按需恢复哨兵，供结尾的剪贴板恢复断言使用
+    if clipboard_files_test {
+        clipboard_set_files(&[CLIP_TEST_FILE]);
+    } else if clipboard_test {
+        clipboard_set_text(CLIP_SENTINEL);
+    }
 
     // 资源压力测试（--stress）：反复触发/关闭气泡 100 次，检查 GDI/句柄/内存不增长
     if stress_mode {

@@ -36,6 +36,7 @@ pub const WM_SHOW: u32 = WM_APP + 1;
 pub const WM_HIDE: u32 = WM_APP + 2;
 pub const WM_INSERT: u32 = WM_APP + 3;
 pub const WM_TRAY: u32 = WM_APP + 4;
+pub const WM_PASTE: u32 = WM_APP + 5;
 
 const TIMER_POLL: usize = 10;
 const POLL_INTERVAL_MS: u32 = 120;
@@ -318,6 +319,20 @@ unsafe extern "system" fn host_wndproc(
                 if fg == a.last_foreground || a.last_foreground.0.is_null() {
                     let text = r.as_str().to_string();
                     win::insert::insert_text(a, &text);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PASTE => {
+            // Keyboard paste seen by the hook: read the clipboard here, never inside the
+            // hook callback, and feed the text into the tracker. Missing or non-text
+            // clipboard content is silently ignored; the clipboard is left untouched.
+            if a.enabled {
+                if let Some(text) = win::insert::read_clipboard_text() {
+                    let t = a.session.on_paste(&text);
+                    if t.hide {
+                        a.bubble.hide();
+                    }
                 }
             }
             LRESULT(0)

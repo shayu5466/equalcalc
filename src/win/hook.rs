@@ -13,6 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL,
     VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMLOCK, VK_PRIOR, VK_RCONTROL,
     VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW,
@@ -24,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use equalcalc::tracker::Event;
-use crate::{app_opt, WM_HIDE, WM_INSERT, WM_SHOW};
+use crate::{app_opt, WM_HIDE, WM_INSERT, WM_PASTE, WM_SHOW};
 
 pub fn install(app: &mut crate::AppState) {
     unsafe {
@@ -271,16 +272,40 @@ unsafe extern "system" fn kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     let tid = GetWindowThreadProcessId(fg, None);
     let layout = GetKeyboardLayout(tid);
 
-    // 输入法布局的中文模式：无法跨进程可靠读取组合串，保守处理为——
-    // 字母键视为输入法组合输入（清空缓冲、不记录、不触发，正常放行）；
-    // 数字/运算符/空格等照常跟踪，保证中文界面下直接输入 3*4= 仍可正常计算。
-    let ime_native = ime_active(fg, tid, layout);
-
-    // Ctrl/Alt/Win 组合键或修饰键本身：清空缓冲并放行
     let ctrl = (a.mods & MOD_CTRL) != 0;
     let alt = (a.mods & MOD_ALT) != 0;
     let win = (a.mods & MOD_WIN) != 0;
-    if ctrl || alt || win || is_modifier_key(vk) {
+    let shift = (a.mods & MOD_SHIFT) != 0;
+
+    // Keyboard paste (Ctrl+V / Ctrl+Shift+V / Shift+Insert): keep the tracking buffer,
+    // notify the host window to read the clipboard outside the hook callback (the
+    // callback must stay lightweight), and let the key pass through to the target app.
+    // Ctrl+Alt (AltGr) is excluded on purpose so AltGr layouts keep the original behavior.
+    if (ctrl && !alt && !win && vk == VK_V.0)
+        || (!ctrl && !alt && !win && shift && vk == VK_INSERT.0)
+    {
+        post(a.host_hwnd, WM_PASTE);
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+
+    // Alt/Win modifier keys and any of their combos: clear the buffer and pass through.
+    if alt || win {
+        let t = a.session.on_event(Event::Clear);
+        if t.hide {
+            post(a.host_hwnd, WM_HIDE);
+        }
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    // Bare modifier keydown (only Ctrl can reach this point): pass through without
+    // clearing. Ctrl may be the prefix of a Ctrl+V paste; a bare Ctrl press used to
+    // clear the buffer immediately, so pasted text could never continue an expression
+    // typed before it (e.g. `12+`). Any real combo character keydown still clears in
+    // the next branch, so Ctrl+C and friends behave exactly as before.
+    if is_modifier_key(vk) {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    // Remaining Ctrl combos (any character other than the paste keys): clear and pass.
+    if ctrl {
         let t = a.session.on_event(Event::Clear);
         if t.hide {
             post(a.host_hwnd, WM_HIDE);
@@ -338,8 +363,13 @@ unsafe extern "system" fn kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
+    // 输入法布局的中文模式：无法跨进程可靠读取组合串，保守处理为——
+    // 字母键视为输入法组合输入（清空缓冲、不记录、不触发，正常放行）；
+    // 数字/运算符/空格等照常跟踪，保证中文界面下直接输入 3*4= 仍可正常计算。
+    let ime_native = ime_active(fg, tid, layout);
+
     // 其余按键翻译成字符（ToUnicodeEx 的 0x4 标志保证不改变死键状态；Win10 1607+）
-    let ks = build_key_state(kb.vkCode, (a.mods & MOD_SHIFT) != 0);
+    let ks = build_key_state(kb.vkCode, shift);
     let mut buf = [0u16; 8];
     let n = ToUnicodeEx(kb.vkCode, kb.scanCode, &ks, &mut buf, 0x4, Some(layout));
     let ch = if n > 0 {
