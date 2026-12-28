@@ -14,7 +14,7 @@
 - **平台**：Windows 10 / 11 x64（Per-Monitor V2 DPI 感知）
 - **语言**：Rust（edition 2021），原生 Win32 API + Direct2D / DirectWrite；无 WebView / 重型 GUI 框架
 - **依赖**：`windows`（Win32 API）、`windows-numerics`（D2D 向量类型，随 `windows` 一起的轻量纯数学 crate）；十进制运算为自研定长 `i128` 实现，未引入第三方大数/十进制库
-- **状态**：首版完成并完成中性气泡改版，已单测 + 实机冒烟 + 实机截图（2026-12-28）
+- **状态**：v0.2.0 单行胶囊气泡 + UIA 光标定位完成，已单测 + 实机冒烟 + 实机截图（2026-12-28）
 - **产物**：单 exe，`target/release/equalcalc.exe`（约 185 KB，无外部资源文件；运行时使用系统自带 d2d1.dll / dwrite.dll）
 
 ## 快速使用
@@ -37,7 +37,7 @@ cargo build --release
 1. 启动后常驻系统托盘（无主窗口、无任务栏按钮），单实例运行；重复启动会直接退出。
 2. 在记事本、输入框、聊天窗口等任意可输入文本的位置输入算式并以 `=` 结束，例如 `3*4=`。
 3. 气泡显示结果 `12`；按 **空格** 或 **鼠标左键点击气泡**，结果追加到 `=` 后：`3*4=12`。
-4. 错误气泡（如 `1/0=`）上方显示原算式、下方结果胶囊精确显示 `null`，不显示任何错误原因；按空格/点击仅关闭，不插入内容。
+4. 错误气泡（如 `1/0=`）以完全相同的单行胶囊精确显示 `null`，不显示任何错误原因；按空格/点击仅关闭，不插入内容。
 
 ### 托盘菜单
 
@@ -94,14 +94,18 @@ cargo build --release
 ### 5. 气泡窗口与视觉
 
 - Win32 分层窗口（`WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`），`WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，点击不抢焦点；阴影区域 `WM_NCHITTEST` 返回 `HTTRANSPARENT` 可穿透。
-- Direct2D + DirectWrite 离屏渲染到 32bpp DIB，再 `UpdateLayeredWindow` 呈现：12px 圆角卡片 + 柔和多层阴影，深/浅两套**中性半透明灰阶**渐变底色与细边框；成功与错误使用完全相同的视觉语言、版式、配色，不使用蓝/红/绿等任何强调色、彩色徽标或感叹号，也不显示快捷键提示文字。
-- 卡片内版式：上方一行显示原算式（如 `3*4=`，中性灰文字），下方一个紧凑结果胶囊显示结果；错误状态结果胶囊文字精确为小写 `null`，不显示错误原因文案。
-- 宽度按原算式与结果胶囊内容自动测量，最小约 92px、最大约 320px；超长原算式/结果文字用字符级省略号截断。
+- Direct2D + DirectWrite 离屏渲染到 32bpp DIB，再 `UpdateLayeredWindow` 呈现：**单行结果胶囊**（按 HTML 设计稿 1:1 落地），内容仅为结果文本；成功与错误使用完全相同的视觉语言、版式、配色，不使用蓝/红/绿等任何强调色、彩色徽标或感叹号。
+- 胶囊版式（逻辑 px，按 DPI 缩放为物理像素）：高 28、水平 padding 0 10、圆角 8、边框 1px、结果字号 13 / 字重 500、`tabular-nums`（等宽数字）；柔和单层观感阴影对齐 CSS `0 4px 12px`（多层低透明度圆角矩形叠加实现，非高斯模糊）。
+- 深浅主题色值（与设计稿一致）：浅色 bg `rgba(255,255,255,0.96)` / border `rgba(0,0,0,0.08)` / shadow `rgba(0,0,0,0.10)` / text `#1f2328` / hover `#f6f8fa` / hint `#6b7280`；深色 bg `rgba(32,32,36,0.96)` / border `rgba(255,255,255,0.10)` / shadow `rgba(0,0,0,0.45)` / text `#e6e6e6` / hover `#2a2a30` / hint `#9ca3af`。
+- 悬停态：鼠标进入胶囊区域（`WM_MOUSEMOVE` + `TrackMouseEvent`/`WM_MOUSELEAVE` 触发重绘）背景切 hover 色、移出恢复；点击等行为不变。
+- 首次提示：进程生命周期内第一次弹气泡时，结果右侧渲染「空格」二字（10 逻辑 px、hint 色、约 0.65 透明度），提示空格可插入结果；之后不再显示（仅内存标志，不写任何文件）。
+- 宽度按结果文本自动测量，最大约 320px；超长结果用字符级省略号截断。
 - 主题跟随系统：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`；`WM_SETTINGCHANGE` / `WM_DPICHANGED` 时重绘。
-- 动画：出现约 130ms 淡入 + 6px 轻微上浮（15ms 定时器逐帧更新常量 alpha 与 y 偏移）；读取 `SPI_GETCLIENTAREAANIMATION`，系统关闭动画（减少动画）时直接显示终态。
-- 位置：优先取前台线程插入符（`GetGUIThreadInfo` + `ClientToScreen`，放在插入符下方，空间不足放上方）；取不到时回退到鼠标附近，再退到活动窗口右下；按目标显示器工作区裁剪，支持多显示器/DPI。
+- 动画：出现约 150ms 淡入 + 2px 上浮（15ms 定时器逐帧更新常量 alpha 与 y 偏移）；读取 `SPI_GETCLIENTAREAANIMATION`，系统关闭动画（减少动画）时直接显示终态。
+- 位置（三级链）：① 前台线程系统插入符（`GetGUIThreadInfo` + `ClientToScreen`）或 UI Automation 光标——水平对齐光标处（`x = caret.left`，即输入 `=` 后光标位置），垂直位于光标底部下方约 5 逻辑 px（空间不足放上方），按目标显示器工作区裁剪；② 取不到时鼠标附近；③ 再退到活动窗口右下。支持多显示器/DPI。
+- UI Automation 光标获取（自绘编辑器无 `hwndCaret`：Chrome/Edge/VSCode/Electron）：优先 `IUIAutomationTextPattern2::GetCaretRange` 的 bounding rect，矩形缺失/退化时降级 `TextPattern::GetSelection`（v2/v1）首 range 的矩形（collapsed selection 即光标位置）；跨进程 COM 查询在专用 MTA 工作线程执行，主线程最多等待约 120ms（≤150ms 预算），任何失败/超时静默降级，不 panic 不卡 UI 线程。
 - Per-Monitor V2：启动时 `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`，按目标显示器 `GetDpiForMonitor` 计算缩放，字体/圆角/阴影/尺寸均按物理像素重算。
-- 未使用 Win11 亚克力/模糊（分层窗口兼容性考虑），采用半透明渐变底色 + 柔和阴影；阴影为多层低透明度圆角矩形叠加（非高斯模糊）。
+- 未使用 Win11 亚克力/模糊（分层窗口兼容性考虑），采用半透明底色 + 柔和阴影。
 
 ### 6. 结果插入
 
@@ -154,7 +158,8 @@ D:/my_code/[工具]等号计算/
 │   ├── tracker.rs             # 128 字符输入跟踪 + 气泡交互状态机（纯逻辑）
 │   ├── main.rs                # 入口、单实例、消息循环、宿主窗口、托盘命令、轮询兜底
 │   └── win/
-│       ├── bubble.rs          # 分层窗口 + Direct2D/DirectWrite 渲染、定位、动画、DPI/主题刷新
+│       ├── bubble.rs          # 分层窗口 + Direct2D/DirectWrite 渲染、单行结果胶囊、定位、动画、DPI/主题刷新
+│       ├── uia.rs             # UI Automation 光标获取（自绘编辑器，MTA 工作线程 + 有界超时）
 │       ├── hook.rs            # WH_KEYBOARD_LL / WH_MOUSE_LL / WinEvent 前台钩子 + IME 放行策略
 │       ├── insert.rs          # SendInput Unicode 插入 + 剪贴板回退（文本/文件列表保存恢复）
 │       ├── tray.rs            # 托盘图标绘制、气泡菜单、开机自启注册表读写
@@ -179,8 +184,9 @@ cargo build --release --example smoke_target --example smoke_driver
 ### 单元测试（`cargo test`）
 
 - `calc::tests` / `decimal::tests` / `tracker::tests`：共 33 个，覆盖任务书全部算式（`3*4=`、`abc3*4=`、`2*3*4=`、`(2+3)*4=`、`0.1+0.2=`、`1/3=`、`2^3=`、`2**3=`、`2×3=`、`2x3=`、`50%=`、`100*50%=`、`3 * 4 =`、`box3*4=`、`-5=`、`2*-3=`、`2^0.5=`、`2^-1=`）、非法输入（`abc=`、`1/0=`、`3+=`、`(-1)^0.5=`、括号不匹配、超长、`9999999999^99=` 溢出且 <100ms 返回）、优先级/舍入/上限、状态机退格/清空/连续 `=`/气泡期间字母/Esc/空格/点击的成功与错误分支。
-- `win::bubble::tests`：3 个，覆盖深/浅中性灰阶调色板（无强调色、半透明底、柔和阴影）、错误结果精确为 `null`、原算式自动补 `=`。
-- `tests/acceptance.rs`：3 个公共 API 验收测试（19 条合法算式 + 全部非法用例 + 状态机分支），与单测一起 **39 passed / 0 failed**。
+- `win::bubble::tests`：5 个，覆盖深/浅设计稿调色板色值（bg/border/text/hover/hint/shadow 逐项断言）、hover 与常态底色不同、单行胶囊布局尺寸（高 28、padding 10、提示宽度、DPI 缩放、最大 320 截断）、首次「空格」提示进程内只出现一次、错误结果精确为 `null`。
+- `win::uia::tests`：2 个，覆盖光标矩形消毒（拒绝离屏/超高/反转矩形、零宽加宽）与 UIA 查询有界不 panic（<500ms 守卫）。
+- `tests/acceptance.rs`：3 个公共 API 验收测试（19 条合法算式 + 全部非法用例 + 状态机分支），与单测一起 **43 passed / 0 failed**。
 
 ### 实机冒烟（自动，使用目标 EDIT 窗口）
 
@@ -214,11 +220,25 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
   - 管理员权限目标窗口（UIPI 拦截）：未实测，按 Windows 机制记录在已知限制中；
   - 剪贴板回退仅恢复文本与文件列表，不保留图片/HTML/RTF；极端 IME 组合+候选数字序列可能误算（见第 7 节）。
 
+### v0.2.0 验证记录（2026-12-28）
+
+- `cargo test`：**43 passed / 0 failed / 0 ignored**（含 bubble 5 项 + uia 2 项新单测）；`cargo build --release --examples` 成功。
+- 冒烟：31 项 **ALL PASS**（SMOKE_ZH_EN 中文布局英文模式）。另一次普通模式 30/31：唯一 FAIL 为 `x_boundary_inserts`——真实 IME 中文模式把 `box` 组合成「博学」，气泡仍正确算出 12 并插入（文本 `博学*4=12`），仅驱动脚本的英文断言不匹配（v0.1 已记录的已知现象，equalcalc 行为正确）。冒烟首跑偶发云桌面前台抢占失败（foreground_ok=false 驱动自终止），清理进程重跑即通过。
+- **记事本实机定位**（Win11 Store 版，RichEdit，系统插入符路径）：输入 `3*4=`，气泡 328ms 出现（无卡顿），胶囊左缘与系统插入符左缘**像素级对齐**（capsule_left == caret.left），垂直位于插入符底部下方 gap 5 逻辑 px；水平定位为「`=` 键按下瞬间的光标」（RichEdit 上屏时序导致比 `=` 后光标左偏约一个字符宽 11px，v0.1 既有行为，本次按「现状路径保留」未改）。
+- **Edge 地址栏实机定位**（Chromium 自绘编辑器，无系统插入符，UIA 路径）：焦点在地址栏（OmniboxViewViews）时，UIA TextPattern2 不可用 → 降级 `TextPattern::GetSelection` 取 collapsed 选区矩形（即光标位置），气泡精确出现在**等号后光标处正下方**（capsule_left == caret.left、capsule_top == caret.bottom + 5，全像素级），worker 查询实测约 7–9ms（远低于 120ms 预算），连续三次复跑位置稳定一致，气泡约 320–340ms 出现（无卡顿）。
+- **降级路径实机验证**：焦点在页面 WebView（无编辑光标）时 UIA 返回空 → 气泡回退鼠标附近定位（位置与回退公式吻合，符合设计）。
+- **首次「空格」提示**：同一进程第一轮气泡宽 61px（结果 + 右侧「空格」提示），第二轮宽 35px（提示消失），实机证明进程内只出现一次。
+- **截图**：深/浅 × 成功/错误 + 超长共 5 张（`AgentTemp/exports/` 与 `docs/screenshots/` 同步）；深色胶囊底采样 RGB(31,31,35) ≈ 设计稿 rgba(32,32,36,0.96) 叠壁纸（差值为壁纸透过 4%），浅色胶囊底采样 RGB(246,246,246)（白底叠壁纸）；胶囊高度 28 逻辑 px（60 物理窗口高 = 28+2×16 阴影边距 @96dpi）、超长截断至 320px 上限。
+- **未验证/限制（v0.2.0）**：
+  - 本机未安装 Chrome 与 VSCode，Chromium 自绘编辑器以 Edge 地址栏实测（同内核、同为 UIA TextPattern 场景）；
+  - 网页内 `<input>` 等渲染器文本框：Chromium 默认不激活 renderer accessibility，`GetFocusedElement` 返回 WebView 外壳（无 TextPattern）→ 回退鼠标定位；地址栏 omnibox 为原生 UI 控件不受此限；
+  - UIA 查询超时（120ms）未在「目标应用挂起」的人为极端场景下实测（代码路径为静默降级，单测覆盖有界性）。
+
 ## 开发/测试用参数
 
 | 参数/环境变量 | 用途 |
 |---|---|
-| `--demo` / `--demo=error` / `--demo=long` | 启动后弹出示例气泡（成功 `3*4=` / `12`、错误 `1/0=` / `null`、超长数字验证省略号），仅开发调试与截图；正常钩子、托盘仍工作 |
+| `--demo` / `--demo=error` / `--demo=long` | 启动后弹出示例气泡（成功 `12`、错误 `null`、超长数字验证省略号；单行胶囊，不带原算式），仅开发调试与截图；正常钩子、托盘仍工作 |
 | `--allow-injected` | 允许钩子处理注入的键盘/鼠标事件，仅供自动化冒烟；自身注入仍被忽略。正常使用不要加 |
 | `EQUALCALC_FORCE_CLIPBOARD=1` | 强制走剪贴板回退路径（验证保存/恢复），仅测试 |
 | `EQUALCALC_THEME=light\|dark` | 临时强制气泡主题（截图验收），仅开发 |
@@ -232,7 +252,7 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
 4. **注入事件被忽略**：正常模式忽略所有 `LLKHF_INJECTED` 事件（包括某些屏幕键盘/自动化工具/远程控制注入），这类输入不会触发气泡。
 5. **`x` 规则**：仅小写 `x` 在两侧均为操作数（数字、`)`、`%`）时当乘号；大写 `X` 或其它位置按边界处理；`x(` 不当作乘法。
 6. **括号/长度/范围**：超过 128 字符、32 层括号或结果 > `1e15` 报错；不支持隐式乘法、函数、科学计数法。
-7. **气泡外观**：未做 Win11 亚克力模糊；采用中性半透明灰阶底色 + 多层柔和阴影，无强调色；成功/错误仅原算式与结果文字不同（错误统一 `null`）。
+7. **气泡外观**：未做 Win11 亚克力模糊；单行结果胶囊 + 半透明底色 + 多层柔和阴影，无强调色；成功与错误仅结果文字不同（错误统一 `null`）。UIA 光标定位依赖目标应用的 UIA provider 质量（Chromium 系编辑器实测可用），provider 响应慢时最多引入约 120ms 等待后降级为鼠标附近定位。
 8. **测试环境**：仓库当前工作树在 Orca worktree 分支，提交后已同步快进到主目录 `main`；测试期间运行过的 `smoke_target`/`equalcalc` 进程均已清理。
 
 ## 版本历史
@@ -241,3 +261,4 @@ $env:EQUALCALC_FORCE_CLIPBOARD=1; $env:EQUALCALC_TEST_CLIPBOARD=1; $env:EQUALCAL
 |---|---|---|
 | v0.1.0 | 2026-12-28 | 首版：表达式解析/十进制求值、输入状态机、分层气泡（D2D/DWrite、深浅主题、DPI、动画、省略号）、全局键盘/鼠标/前台钩子、SendInput+剪贴板回退插入、托盘菜单/开机自启、单实例、--demo、单测+验收+自动冒烟与资源压力测试、README 与截图 |
 | v0.1.1 | 2026-12-28 | 气泡改版：中性灰阶双行卡片（上原算式 / 下紧凑结果胶囊），成功与错误同版式同配色、错误胶囊统一 `null`，移除徽标/提示文案/强调色；更新单测断言、冒烟说明、README 与实机截图 |
+| v0.2.0 | 2026-12-28 | 气泡改版：单行极简结果胶囊（按 HTML 设计稿：高 28 / padding 10 / 圆角 8 / 13px 字重 500 tabular-nums / 柔和阴影 0 4px 12px / hover 换底色 / 首次「空格」提示仅进程内一次 / 150ms 淡入 + 2px 上浮），去除原算式行；定位新增 UI Automation 光标获取（TextPattern2::GetCaretRange → GetSelection 降级，MTA 工作线程 + 约 120ms 有界超时），自绘编辑器（Chrome/Edge/VSCode/Electron）也能从等号后光标处弹出，插入符下方 gap 由 8 收紧到 5 逻辑 px；错误与成功同版式（`null`）；补单测（调色板色值、单行布局、首次提示一次、UIA 消毒/有界性），README 与截图更新 |

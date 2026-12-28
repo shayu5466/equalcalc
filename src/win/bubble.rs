@@ -1,4 +1,7 @@
 //! 气泡窗口：Win32 Layered Window + Direct2D/DirectWrite 渲染，Per-Monitor DPI，淡入/上浮动画。
+//!
+//! v0.2.0: single-line result capsule (per the HTML mockup), caret
+//! positioning with a UI Automation fallback for self-drawn editors.
 
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -8,21 +11,21 @@ use windows::core::{w, PCWSTR};
 use windows_numerics::Vector2;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -31,27 +34,49 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HKL, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
     GetWindowRect, GetWindowThreadProcessId, KillTimer, LoadCursorW,
     RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, UpdateLayeredWindow, GUITHREADINFO, HCURSOR,
     HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE,
     SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, ULW_ALPHA, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use equalcalc::tracker::Payload;
 use crate::win::theme;
+use crate::win::uia;
 use crate::win::util::{point_in_rect, wide};
 
 pub const TIMER_ANIM: usize = 1;
 pub const TIMER_TIMEOUT: usize = 2;
-const ANIM_MS: f32 = 130.0;
+const ANIM_MS: f32 = 150.0;
+const ANIM_RISE: f32 = 2.0;
 const TIMEOUT_MS: u32 = 10_000;
+
+// Layout constants from the design mockup, in logical px (scaled by DPI).
+const CAPSULE_H: f32 = 28.0;
+const CAPSULE_PAD_X: f32 = 10.0;
+const CAPSULE_RADIUS: f32 = 8.0;
+const TEXT_SIZE: f32 = 13.0;
+const HINT_SIZE: f32 = 10.0;
+const HINT_GAP: f32 = 6.0;
+const MAX_W: f32 = 320.0;
+// Mockup shadow: 0 4px 12px -> offset 4, spread 12 (padded symmetrically).
+const SHADOW_OFFSET_Y: f32 = 4.0;
+const SHADOW_BLUR: f32 = 12.0;
+// Vertical gap below the caret (logical px), tightened from 8 to 5 (4..6).
+const CARET_GAP: f32 = 5.0;
+/// First-use hint shown right of the result on the first bubble of the
+/// process lifetime (in-memory only, never written anywhere).
+const HINT_TEXT: &str = "空格";
 
 pub const CLASS_NAME: &str = "EqualCalcBubble";
 
@@ -61,46 +86,43 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 
 #[derive(Clone, Copy)]
 struct BubblePalette {
+    bg: D2D1_COLOR_F,
+    bg_hover: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
+    text: D2D1_COLOR_F,
+    hint: D2D1_COLOR_F,
+    /// Combined opacity of the stacked shadow layers.
     shadow_alpha: f32,
-    card_top: D2D1_COLOR_F,
-    card_bottom: D2D1_COLOR_F,
-    card_border: D2D1_COLOR_F,
-    expr_color: D2D1_COLOR_F,
-    capsule_bg: D2D1_COLOR_F,
-    capsule_border: D2D1_COLOR_F,
-    result_color: D2D1_COLOR_F,
 }
 
-/// 深/浅两套中性灰阶配色：成功与错误完全共用，不使用任何强调色。
+/// Design tokens translated 1:1 from the HTML mockup. Success and error
+/// share the exact same capsule (error renders `null`); no accent colors.
 fn palette(dark: bool) -> BubblePalette {
     if dark {
         BubblePalette {
-            shadow_alpha: 0.038,
-            card_top: rgba(0.165, 0.165, 0.165, 0.94),
-            card_bottom: rgba(0.105, 0.105, 0.105, 0.94),
-            card_border: rgba(1.0, 1.0, 1.0, 0.10),
-            expr_color: rgba(0.64, 0.64, 0.64, 1.0),
-            capsule_bg: rgba(1.0, 1.0, 1.0, 0.09),
-            capsule_border: rgba(1.0, 1.0, 1.0, 0.08),
-            result_color: rgba(0.96, 0.96, 0.96, 1.0),
+            bg: rgba(32.0 / 255.0, 32.0 / 255.0, 36.0 / 255.0, 0.96),
+            bg_hover: rgba(42.0 / 255.0, 42.0 / 255.0, 48.0 / 255.0, 1.0),
+            border: rgba(1.0, 1.0, 1.0, 0.10),
+            text: rgba(230.0 / 255.0, 230.0 / 255.0, 230.0 / 255.0, 1.0),
+            hint: rgba(156.0 / 255.0, 163.0 / 255.0, 175.0 / 255.0, 1.0),
+            shadow_alpha: 0.45,
         }
     } else {
         BubblePalette {
-            shadow_alpha: 0.024,
-            card_top: rgba(1.0, 1.0, 1.0, 0.97),
-            card_bottom: rgba(0.955, 0.955, 0.955, 0.97),
-            card_border: rgba(0.0, 0.0, 0.0, 0.08),
-            expr_color: rgba(0.44, 0.44, 0.44, 1.0),
-            capsule_bg: rgba(0.0, 0.0, 0.0, 0.055),
-            capsule_border: rgba(0.0, 0.0, 0.0, 0.06),
-            result_color: rgba(0.10, 0.10, 0.10, 1.0),
+            bg: rgba(1.0, 1.0, 1.0, 0.96),
+            bg_hover: rgba(246.0 / 255.0, 248.0 / 255.0, 250.0 / 255.0, 1.0),
+            border: rgba(0.0, 0.0, 0.0, 0.08),
+            text: rgba(31.0 / 255.0, 35.0 / 255.0, 40.0 / 255.0, 1.0),
+            hint: rgba(107.0 / 255.0, 114.0 / 255.0, 128.0 / 255.0, 1.0),
+            shadow_alpha: 0.10,
         }
     }
 }
 
 pub const ERROR_RESULT_TEXT: &str = "null";
 
-/// 结果胶囊文字：成功显示结果，错误统一精确显示 `null`，不展示任何错误原因文案。
+/// Result capsule text: the result on success, exactly `null` on error
+/// (no error reason is ever shown).
 fn result_text(payload: Payload) -> String {
     match payload {
         Payload::Success(r) => r.as_str().to_string(),
@@ -108,13 +130,43 @@ fn result_text(payload: Payload) -> String {
     }
 }
 
-/// 顶部原算式文案：在回溯出的算式后补上触发用的 `=`。
-fn display_expression(expr: &str) -> String {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() {
-        "=".to_string()
-    } else {
-        format!("{trimmed}=")
+/// Single-line capsule layout math (pure, unit-testable).
+struct CapsuleMetrics {
+    capsule_w: i32,
+    capsule_h: i32,
+    /// Width budget for the result layout before ellipsis trimming kicks in.
+    result_limit: f32,
+}
+
+fn capsule_metrics(result_w: f32, hint_w: f32, show_hint: bool, scale: f32) -> CapsuleMetrics {
+    let pad = CAPSULE_PAD_X * scale;
+    let hint_block = if show_hint { HINT_GAP * scale + hint_w } else { 0.0 };
+    // The first-use hint only appears with short results, so only the result
+    // text is trimmed; the hint itself never is.
+    let result_limit = (MAX_W * scale - 2.0 * pad - hint_block).max(16.0 * scale);
+    let result_w = result_w.min(result_limit);
+    let capsule_w = (2.0 * pad + result_w + hint_block).round() as i32;
+    let capsule_h = (CAPSULE_H * scale).round() as i32;
+    CapsuleMetrics { capsule_w, capsule_h, result_limit }
+}
+
+/// In-memory one-shot flag for the first-use "空格" hint. Shown exactly once
+/// per process lifetime; never persisted to any file.
+#[derive(Debug)]
+struct FirstHint {
+    pending: bool,
+}
+
+impl FirstHint {
+    const fn new() -> Self {
+        FirstHint { pending: true }
+    }
+
+    /// Returns true exactly once per process.
+    fn take(&mut self) -> bool {
+        let shown = self.pending;
+        self.pending = false;
+        shown
     }
 }
 
@@ -124,8 +176,6 @@ pub struct Bubble {
     /// 卡片区域（屏幕坐标，物理像素），用于命中测试与鼠标钩子判断。
     pub card_rect: RECT,
     pub payload: Option<Payload>,
-    /// 顶部显示的原算式（不含触发用的 `=`，渲染时补齐）。
-    expr: String,
     // D2D/DWrite
     factory: Option<ID2D1Factory>,
     dwrite: Option<IDWriteFactory>,
@@ -148,6 +198,11 @@ pub struct Bubble {
     dpi: u32,
     dark: bool,
     reduced_motion: bool,
+    // v0.2: hover + first-use hint
+    hover: bool,
+    tracking_leave: bool,
+    first_hint: FirstHint,
+    show_hint: bool,
     // 动画
     anim_start: Option<Instant>,
     anim_timer: bool,
@@ -161,7 +216,6 @@ impl Bubble {
             visible: false,
             card_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             payload: None,
-            expr: String::new(),
             factory: None,
             dwrite: None,
             rt: None,
@@ -182,6 +236,10 @@ impl Bubble {
             dpi: 96,
             dark: true,
             reduced_motion: false,
+            hover: false,
+            tracking_leave: false,
+            first_hint: FirstHint::new(),
+            show_hint: false,
             anim_start: None,
             anim_timer: false,
             timeout_timer: false,
@@ -242,7 +300,7 @@ impl Bubble {
                 let Some(f) = &self.factory else { return false };
                 let props = D2D1_RENDER_TARGET_PROPERTIES {
                     r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                    pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
                         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
@@ -375,8 +433,7 @@ impl Bubble {
 
     fn measure_caret(fg: HWND) -> (Option<RECT>, POINT) {
         unsafe {
-            let mut caret_rect = None;
-            let mut caret_pt = POINT { x: 0, y: 0 };
+            let mut caret_rect: Option<RECT> = None;
             let tid = GetWindowThreadProcessId(fg, None);
             if tid != 0 {
                 let mut gti = GUITHREADINFO {
@@ -403,12 +460,21 @@ impl Bubble {
                                 right: tile(br.x, tl.x),
                                 bottom: br.y,
                             });
-                            caret_pt = POINT { x: tl.x, y: br.y };
                         }
                     }
                 }
             }
+            // Self-drawn editors (Chrome/Edge/VSCode/Electron) expose no Win32
+            // caret: ask UI Automation for the focused element's caret range
+            // (bounded wait, any failure silently falls through).
             if caret_rect.is_none() {
+                caret_rect = uia::focused_caret_rect();
+            }
+            let mut caret_pt = POINT { x: 0, y: 0 };
+            if let Some(cr) = caret_rect {
+                caret_pt = POINT { x: cr.left, y: cr.bottom };
+            } else {
+                // 回退：鼠标附近（再由 place() 退到活动窗口右下）
                 let mut cur = POINT { x: 0, y: 0 };
                 if GetCursorPos(&mut cur).is_ok() {
                     caret_pt = cur;
@@ -450,12 +516,15 @@ impl Bubble {
         (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
     }
 
-    /// 根据插入符/鼠标/活动窗口计算卡片最终位置，并设定窗口最终位置。
+    /// 根据插入符/鼠标/活动窗口计算胶囊最终位置，并设定窗口最终位置。
     fn place(&mut self, fg: HWND, work: RECT, scale: f32) {
-        let gap = (8.0 * scale).round() as i32;
+        let gap = (CARET_GAP * scale).round() as i32;
         let margin = self.shadow_pad + (4.0 * scale).round() as i32;
         let (mut x, mut y);
         if let Some(cr) = self.caret_rect {
+            // Caret path (system caret or UIA): horizontal x = caret left
+            // (= text cursor position right after '='), vertically below the
+            // caret with a tight gap; flip above if it does not fit.
             x = cr.left;
             let below = cr.bottom + gap;
             if below + self.card_h <= work.bottom - margin {
@@ -502,7 +571,7 @@ impl Bubble {
         };
     }
 
-    /// 渲染当前 payload 到 DIB，计算 win/card 尺寸。
+    /// 渲染单行结果胶囊到 DIB，计算 win/card 尺寸。
     unsafe fn render(&mut self, payload: Payload, scale: f32) -> bool {
         if !self.ensure_gfx() {
             return false;
@@ -510,26 +579,14 @@ impl Bubble {
         let Some(dwrite) = self.dwrite.clone() else { return false };
         let Some(rt) = self.rt.clone() else { return false };
         let text = result_text(payload);
-        let expr_text = display_expression(&self.expr);
         let dark = self.dark;
         let pal = palette(dark);
 
-        let shadow_pad_f = (14.0 * scale).round();
-        let in_pad_x = (12.0 * scale).round();
-        let in_pad_top = (10.0 * scale).round();
-        let in_pad_bottom = (10.0 * scale).round();
-        let expr_h = (18.0 * scale).round();
-        let line_gap = (4.0 * scale).round();
-        let capsule_h = (24.0 * scale).round();
-        let capsule_pad = (9.0 * scale).round();
-        let card_h_f = in_pad_top + expr_h + line_gap + capsule_h + in_pad_bottom;
-        let max_card = (320.0 * scale).round();
-        let min_card = (92.0 * scale).round();
-        let radius = 12.0 * scale;
-        let capsule_radius = capsule_h / 2.0;
+        let shadow_pad_f = ((SHADOW_BLUR + SHADOW_OFFSET_Y) * scale).round();
+        let radius = CAPSULE_RADIUS * scale;
         let fam = wide("Microsoft YaHei UI");
 
-        let mk_fmt = |size: f32, weight, align_center: bool| -> Option<IDWriteTextFormat> {
+        let mk_fmt = |size: f32, weight| -> Option<IDWriteTextFormat> {
             let fmt = dwrite
                 .CreateTextFormat(
                     PCWSTR(fam.as_ptr()),
@@ -542,16 +599,21 @@ impl Bubble {
                 )
                 .ok()?;
             let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetTextAlignment(if align_center {
-                DWRITE_TEXT_ALIGNMENT_CENTER
-            } else {
-                DWRITE_TEXT_ALIGNMENT_LEADING
-            });
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             Some(fmt)
         };
-        let Some(fmt_expr) = mk_fmt(12.0 * scale, DWRITE_FONT_WEIGHT_REGULAR, false) else { return false };
-        let Some(fmt_result) = mk_fmt(15.0 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, false) else { return false };
+        // Result: 13px / weight 500 (medium). Hint: 10px regular.
+        let Some(fmt_result) = mk_fmt(TEXT_SIZE * scale, DWRITE_FONT_WEIGHT_MEDIUM) else { return false };
+        let hint_needed = self.show_hint;
+        let fmt_hint = if hint_needed {
+            match mk_fmt(HINT_SIZE * scale, DWRITE_FONT_WEIGHT_REGULAR) {
+                Some(f) => Some(f),
+                None => return false,
+            }
+        } else {
+            None
+        };
 
         let mk_layout = |fmt: &IDWriteTextFormat, text: &str, max_w: f32, max_h: f32, ellipsis: bool| -> Option<IDWriteTextLayout> {
             let units: Vec<u16> = text.encode_utf16().collect();
@@ -577,43 +639,57 @@ impl Bubble {
             }
             Some(m.width)
         };
-        let Some(expr_nat) = measure(&fmt_expr, &expr_text) else { return false };
         let Some(result_nat) = measure(&fmt_result, &text) else { return false };
-
-        let max_inner = max_card - 2.0 * in_pad_x;
-        let expr_w = expr_nat.ceil().max(1.0);
-        let result_text_limit = (max_inner - 2.0 * capsule_pad).max(16.0 * scale);
-        let result_content_w = result_nat.ceil().min(result_text_limit);
-        let capsule_w = result_content_w + 2.0 * capsule_pad;
-        let content_w = expr_w.max(capsule_w);
-        let card_w_f = (content_w + 2.0 * in_pad_x).clamp(min_card, max_card);
-        let card_w = card_w_f.ceil() as i32;
-        let card_h = card_h_f as i32;
-        let inner_w = card_w as f32 - 2.0 * in_pad_x;
-        let result_layout_w = (capsule_w - 2.0 * capsule_pad).max(1.0);
-
-        let Some(expr_layout) = mk_layout(&fmt_expr, &expr_text, inner_w, expr_h, true) else { return false };
-        let Some(result_layout) = mk_layout(&fmt_result, &text, result_layout_w, capsule_h, true) else { return false };
+        let hint_nat = match &fmt_hint {
+            Some(f) => match measure(f, HINT_TEXT) {
+                Some(v) => v,
+                None => return false,
+            },
+            None => 0.0,
+        };
+        let m = capsule_metrics(result_nat, hint_nat, hint_needed, scale);
+        let CapsuleMetrics { capsule_w, capsule_h, result_limit } = m;
 
         let shadow_pad = shadow_pad_f as i32;
-        let win_w = card_w + 2 * shadow_pad;
-        let win_h = card_h + 2 * shadow_pad;
+        let win_w = capsule_w + 2 * shadow_pad;
+        let win_h = capsule_h + 2 * shadow_pad;
 
         if !self.ensure_surface(win_w, win_h) {
             return false;
         }
-        self.card_w = card_w;
-        self.card_h = card_h;
+        self.card_w = capsule_w;
+        self.card_h = capsule_h;
         self.shadow_pad = shadow_pad;
         self.win_w = win_w;
         self.win_h = win_h;
 
-        let origin_x = shadow_pad as f32;
-        let origin_y = shadow_pad as f32;
-        let card_left = origin_x;
-        let card_top = origin_y;
-        let card_right = origin_x + card_w as f32;
-        let card_bottom = origin_y + card_h as f32;
+        let cap_left = shadow_pad as f32;
+        let cap_top = shadow_pad as f32;
+        let cap_right = cap_left + capsule_w as f32;
+        let cap_bottom = cap_top + capsule_h as f32;
+
+        let Some(result_layout) = mk_layout(&fmt_result, &text, result_limit, capsule_h as f32, true)
+        else { return false };
+        // tabular-nums (tnum): equal-width digits as in the mockup.
+        if let Ok(typo) = dwrite.CreateTypography() {
+            let feature = DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            };
+            if typo.AddFontFeature(feature).is_ok() {
+                let _ = result_layout.SetTypography(
+                    &typo,
+                    DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX },
+                );
+            }
+        }
+        let hint_layout = match &fmt_hint {
+            Some(f) => match mk_layout(f, HINT_TEXT, hint_nat.max(1.0), capsule_h as f32, false) {
+                Some(l) => Some(l),
+                None => return false,
+            },
+            None => None,
+        };
 
         let bind_rect = RECT { left: 0, top: 0, right: win_w, bottom: win_h };
         if rt.BindDC(self.memdc, &bind_rect).is_err() {
@@ -624,73 +700,31 @@ impl Bubble {
         let transparent = rgba(0.0, 0.0, 0.0, 0.0);
         rt.Clear(Some(&transparent));
 
-        // 柔和阴影：10 层由外到内叠加的低透明度圆角矩形
-        let layers = 10;
-        for k in (1..=layers).rev() {
-            let t = k as f32 / layers as f32;
+        // Soft shadow (mockup: 0 4px 12px): stacked low-alpha rounded rects,
+        // per-layer alpha derived from the combined target opacity so the
+        // stack reads as one soft shadow of the right strength.
+        let layers = 10.0f32;
+        let per_layer = 1.0 - (1.0 - pal.shadow_alpha).powf(1.0 / layers);
+        let shadow_dy = SHADOW_OFFSET_Y * scale;
+        for k in (1..=layers as i32).rev() {
+            let t = k as f32 / layers;
             let grow = shadow_pad_f * t;
             let rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: card_left - grow,
-                    top: card_top - grow + (1.5 * scale + grow * 0.12),
-                    right: card_right + grow,
-                    bottom: card_bottom + grow + (1.5 * scale + grow * 0.12),
+                    left: cap_left - grow,
+                    top: cap_top - grow,
+                    right: cap_right + grow,
+                    bottom: cap_bottom + grow + shadow_dy * t,
                 },
-                radiusX: radius + grow * 0.6,
-                radiusY: radius + grow * 0.6,
+                radiusX: radius + grow,
+                radiusY: radius + grow,
             };
-            if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, pal.shadow_alpha), None) {
+            if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, per_layer), None) {
                 rt.FillRoundedRectangle(&rr, &brush);
             }
         }
 
-        // 卡片底色：中性半透明渐变
-        let card_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: card_left,
-                top: card_top,
-                right: card_right,
-                bottom: card_bottom,
-            },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: pal.card_top },
-            D2D1_GRADIENT_STOP { position: 1.0, color: pal.card_bottom },
-        ];
-        if let Ok(coll) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 { X: 0.0, Y: card_top },
-                endPoint: Vector2 { X: 0.0, Y: card_bottom },
-            };
-            if let Ok(brush) = rt.CreateLinearGradientBrush(&props, None, &coll) {
-                rt.FillRoundedRectangle(&card_rr, &brush);
-            }
-        }
-
-        // 细边框
-        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.card_border, None) {
-            rt.DrawRoundedRectangle(&card_rr, &brush, 1.0 * scale, None);
-        }
-
-        // 上方原算式（中性灰）
-        let expr_x = card_left + in_pad_x;
-        let expr_y = card_top + in_pad_top;
-        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.expr_color, None) {
-            rt.DrawTextLayout(
-                Vector2 { X: expr_x, Y: expr_y },
-                &expr_layout,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-        }
-
-        // 下方紧凑结果胶囊（成功与错误完全同版式/同配色；错误文字为 null）
-        let cap_left = card_left + in_pad_x;
-        let cap_top = card_top + in_pad_top + expr_h + line_gap;
-        let cap_right = cap_left + capsule_w;
-        let cap_bottom = cap_top + capsule_h;
+        // Capsule body: bg switches to the hover color while hovered.
         let cap_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: cap_left,
@@ -698,30 +732,50 @@ impl Bubble {
                 right: cap_right,
                 bottom: cap_bottom,
             },
-            radiusX: capsule_radius,
-            radiusY: capsule_radius,
+            radiusX: radius,
+            radiusY: radius,
         };
-        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.capsule_bg, None) {
+        let body = if self.hover { pal.bg_hover } else { pal.bg };
+        if let Ok(brush) = rt.CreateSolidColorBrush(&body, None) {
             rt.FillRoundedRectangle(&cap_rr, &brush);
         }
-        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.capsule_border, None) {
+        // 1px border
+        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.border, None) {
             rt.DrawRoundedRectangle(&cap_rr, &brush, 1.0 * scale, None);
         }
-        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.result_color, None) {
+
+        // Result text, vertically centered in the capsule.
+        if let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) {
             rt.DrawTextLayout(
-                Vector2 { X: cap_left + capsule_pad, Y: cap_top },
+                Vector2 { X: cap_left + CAPSULE_PAD_X * scale, Y: cap_top },
                 &result_layout,
                 &brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
         }
 
+        // First-use "空格" hint right of the result (muted, ~0.65 opacity).
+        if let (Some(layout), Some(_)) = (&hint_layout, &fmt_hint) {
+            let hint_color = D2D1_COLOR_F { a: 0.65, ..pal.hint };
+            let x = cap_left + CAPSULE_PAD_X * scale
+                + result_nat.min(result_limit).ceil()
+                + HINT_GAP * scale;
+            if let Ok(brush) = rt.CreateSolidColorBrush(&hint_color, None) {
+                rt.DrawTextLayout(
+                    Vector2 { X: x, Y: cap_top },
+                    layout,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
+
         let _ = rt.EndDraw(None, None);
         true
     }
 
-    /// 显示气泡（payload 与顶部原算式已由状态机/平台层给出）。返回是否成功显示。
-    pub fn show(&mut self, payload: Payload, expr: &str) -> bool {
+    /// 显示气泡（payload 已由状态机/平台层给出）。返回是否成功显示。
+    pub fn show(&mut self, payload: Payload) -> bool {
         unsafe {
             if self.hwnd.0.is_null() {
                 return false;
@@ -729,6 +783,10 @@ impl Bubble {
             let fg = GetForegroundWindow();
             self.dark = !theme::apps_use_light_theme();
             self.reduced_motion = !theme::animations_enabled();
+            // First bubble of the process lifetime carries the space hint.
+            self.show_hint = self.first_hint.take();
+            self.hover = false;
+            self.tracking_leave = false;
             let (caret_rect, anchor_pt) = Self::measure_caret(fg);
             self.caret_rect = caret_rect;
             self.anchor_pt = anchor_pt;
@@ -740,8 +798,6 @@ impl Bubble {
             let (work, dpi) = Self::monitor_info_at(monitor_pt);
             self.dpi = dpi;
             let scale = dpi as f32 / 96.0;
-            self.expr.clear();
-            self.expr.push_str(expr);
             if !self.render(payload, scale) {
                 return false;
             }
@@ -749,9 +805,9 @@ impl Bubble {
             self.payload = Some(payload);
             self.visible = true;
 
-            // 初始状态：动画从透明 + 略微下沉开始
+            // Initial state: fade in from transparent + 2px below (150ms).
             let start_alpha = if self.reduced_motion { 255 } else { 0 };
-            let start_dy = if self.reduced_motion { 0 } else { (6.0 * scale).round() as i32 };
+            let start_dy = if self.reduced_motion { 0 } else { (ANIM_RISE * scale).round() as i32 };
             self.update_layered(start_alpha, start_dy);
             let _ = SetWindowPos(
                 self.hwnd,
@@ -838,8 +894,55 @@ impl Bubble {
             }
             self.visible = false;
             self.payload = None;
-            self.expr.clear();
+            self.hover = false;
+            self.tracking_leave = false;
+            self.show_hint = false;
             self.card_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        }
+    }
+
+    /// 鼠标移入/移出胶囊：切换 hover 底色（点击等行为不变）。
+    pub fn on_mouse_move(&mut self, pt: POINT) {
+        if !self.visible {
+            return;
+        }
+        let inside = point_in_rect(pt, self.card_rect);
+        if inside != self.hover {
+            self.hover = inside;
+            self.repaint();
+        }
+        if inside && !self.tracking_leave {
+            self.tracking_leave = true;
+            unsafe {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        }
+    }
+
+    /// WM_MOUSELEAVE：恢复常态底色。
+    pub fn on_mouse_leave(&mut self) {
+        self.tracking_leave = false;
+        if self.hover {
+            self.hover = false;
+            self.repaint();
+        }
+    }
+
+    /// Re-render the current payload (hover color switch) and push it out.
+    fn repaint(&mut self) {
+        if let Some(payload) = self.payload {
+            let scale = self.dpi as f32 / 96.0;
+            unsafe {
+                if self.render(payload, scale) {
+                    self.update_layered(255, 0);
+                }
+            }
         }
     }
 
@@ -859,7 +962,7 @@ impl Bubble {
         let eased = 1.0 - (1.0 - p).powi(3);
         let alpha = (eased * 255.0).round() as u8;
         let scale = self.dpi as f32 / 96.0;
-        let y_off = ((1.0 - eased) * 6.0 * scale).round() as i32;
+        let y_off = ((1.0 - eased) * ANIM_RISE * scale).round() as i32;
         unsafe {
             self.update_layered(alpha.min(255), y_off);
         }
@@ -923,6 +1026,19 @@ unsafe extern "system" fn bubble_wndproc(
                 LRESULT(HTTRANSPARENT as isize)
             }
         }
+        WM_MOUSEMOVE => {
+            // Client coords -> screen coords (WS_POPUP: client == window rect).
+            let a = crate::app();
+            let x = (lparam.0 & 0xffff) as i16 as i32 + a.bubble.final_pos.x;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32 + a.bubble.final_pos.y;
+            a.bubble.on_mouse_move(POINT { x, y });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let a = crate::app();
+            a.bubble.on_mouse_leave();
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let a = crate::app();
             crate::handle_bubble_click(a);
@@ -964,34 +1080,106 @@ mod tests {
     use super::*;
     use equalcalc::calc::FixedStr;
 
-    fn neutral(c: D2D1_COLOR_F) -> bool {
-        (c.r - c.g).abs() < 1e-6 && (c.g - c.b).abs() < 1e-6
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    fn color_eq(c: D2D1_COLOR_F, expected: D2D1_COLOR_F) -> bool {
+        near(c.r, expected.r) && near(c.g, expected.g) && near(c.b, expected.b) && near(c.a, expected.a)
     }
 
     #[test]
-    fn success_and_error_share_neutral_palette() {
+    fn palette_matches_design_tokens() {
+        // Light: bg rgba(255,255,255,.96) border rgba(0,0,0,.08) shadow .10
+        //        text #1f2328 hover #f6f8fa hint #6b7280
+        let p = palette(false);
+        assert!(color_eq(p.bg, rgba(1.0, 1.0, 1.0, 0.96)), "light bg");
+        assert!(color_eq(p.border, rgba(0.0, 0.0, 0.0, 0.08)), "light border");
+        assert!(near(p.shadow_alpha, 0.10), "light shadow");
+        assert!(
+            color_eq(
+                p.text,
+                rgba(31.0 / 255.0, 35.0 / 255.0, 40.0 / 255.0, 1.0)
+            ),
+            "light text"
+        );
+        assert!(
+            color_eq(
+                p.bg_hover,
+                rgba(246.0 / 255.0, 248.0 / 255.0, 250.0 / 255.0, 1.0)
+            ),
+            "light hover"
+        );
+        assert!(
+            color_eq(
+                p.hint,
+                rgba(107.0 / 255.0, 114.0 / 255.0, 128.0 / 255.0, 1.0)
+            ),
+            "light hint"
+        );
+        // Dark: bg rgba(32,32,36,.96) border rgba(255,255,255,.10) shadow .45
+        //       text #e6e6e6 hover #2a2a30 hint #9ca3af
+        let p = palette(true);
+        assert!(
+            color_eq(p.bg, rgba(32.0 / 255.0, 32.0 / 255.0, 36.0 / 255.0, 0.96)),
+            "dark bg"
+        );
+        assert!(color_eq(p.border, rgba(1.0, 1.0, 1.0, 0.10)), "dark border");
+        assert!(near(p.shadow_alpha, 0.45), "dark shadow");
+        assert!(color_eq(p.text, rgba(230.0 / 255.0, 230.0 / 255.0, 230.0 / 255.0, 1.0)), "dark text");
+        assert!(
+            color_eq(
+                p.bg_hover,
+                rgba(42.0 / 255.0, 42.0 / 255.0, 48.0 / 255.0, 1.0)
+            ),
+            "dark hover"
+        );
+        assert!(
+            color_eq(
+                p.hint,
+                rgba(156.0 / 255.0, 163.0 / 255.0, 175.0 / 255.0, 1.0)
+            ),
+            "dark hint"
+        );
+    }
+
+    #[test]
+    fn hover_swaps_background_color() {
         for dark in [true, false] {
             let p = palette(dark);
-            for c in [
-                p.card_top,
-                p.card_bottom,
-                p.card_border,
-                p.expr_color,
-                p.capsule_bg,
-                p.capsule_border,
-                p.result_color,
-            ] {
-                assert!(
-                    neutral(c),
-                    "配色必须为中性灰阶: dark={dark} r={} g={} b={}",
-                    c.r,
-                    c.g,
-                    c.b
-                );
-            }
-            assert!(p.card_top.a < 1.0 && p.card_bottom.a < 1.0, "卡片应为半透明底色");
-            assert!(p.shadow_alpha > 0.0 && p.shadow_alpha < 0.1, "应为柔和阴影");
+            assert!(!color_eq(p.bg, p.bg_hover), "hover must differ: dark={dark}");
         }
+    }
+
+    #[test]
+    fn single_line_capsule_layout() {
+        // 96 DPI, no hint: w = text + 2*10, h = 28
+        let m = capsule_metrics(16.0, 0.0, false, 1.0);
+        assert_eq!(m.capsule_h, 28);
+        assert_eq!(m.capsule_w, 36);
+        assert!(near(m.result_limit, 300.0));
+        // with the first-use hint: + gap(6) + hint width
+        let m = capsule_metrics(16.0, 22.0, true, 1.0);
+        assert_eq!(m.capsule_w, 64);
+        assert_eq!(m.capsule_h, 28);
+        assert!(near(m.result_limit, 300.0 - 28.0));
+        // 150% DPI: everything scales physically
+        let m = capsule_metrics(24.0, 0.0, false, 1.5);
+        assert_eq!(m.capsule_h, 42);
+        assert_eq!(m.capsule_w, 54); // 24 + 2*15
+        assert!(near(m.result_limit, 480.0 - 30.0));
+        // overlong result: capsule clamps to max width, result is trimmed
+        let m = capsule_metrics(10000.0, 0.0, false, 1.0);
+        assert_eq!(m.capsule_w, 320);
+        assert!(near(m.result_limit, 300.0));
+    }
+
+    #[test]
+    fn first_use_hint_shown_exactly_once() {
+        let mut f = FirstHint::new();
+        assert!(f.take(), "first bubble carries the hint");
+        assert!(!f.take(), "second bubble does not");
+        assert!(!f.take());
     }
 
     #[test]
@@ -1000,13 +1188,6 @@ mod tests {
         assert_eq!(result_text(Payload::Error("括号不匹配")), "null");
         assert_eq!(result_text(Payload::Success(FixedStr::from_ascii("12"))), "12");
         assert_eq!(ERROR_RESULT_TEXT, "null");
-    }
-
-    #[test]
-    fn expression_line_appends_equals() {
-        assert_eq!(display_expression("3*4"), "3*4=");
-        assert_eq!(display_expression("  1/0  "), "1/0=");
-        assert_eq!(display_expression(""), "=");
     }
 }
 
