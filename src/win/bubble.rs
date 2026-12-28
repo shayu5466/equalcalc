@@ -1,7 +1,8 @@
 //! 气泡窗口：Win32 Layered Window + Direct2D/DirectWrite 渲染，Per-Monitor DPI，淡入/上浮动画。
 //!
-//! v0.2.0: single-line result capsule (per the HTML mockup), caret
-//! positioning with a UI Automation fallback for self-drawn editors.
+//! v0.3.0: single-line result capsule (per the HTML mockup) at a fixed
+//! position: horizontally centered on the foreground window's monitor work
+//! area, bottom edge 24 logical px above the taskbar.
 
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -29,8 +30,8 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
-    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -40,9 +41,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HKL, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowRect, GetWindowThreadProcessId, KillTimer, LoadCursorW,
-    RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, UpdateLayeredWindow, GUITHREADINFO, HCURSOR,
+    CreateWindowExW, DefWindowProcW, GetForegroundWindow, KillTimer, LoadCursorW,
+    RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, UpdateLayeredWindow, HCURSOR,
     HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE,
     SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, ULW_ALPHA, WM_DPICHANGED,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
@@ -52,7 +52,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use equalcalc::tracker::Payload;
 use crate::win::theme;
-use crate::win::uia;
 use crate::win::util::{point_in_rect, wide};
 
 pub const TIMER_ANIM: usize = 1;
@@ -72,8 +71,9 @@ const MAX_W: f32 = 320.0;
 // Mockup shadow: 0 4px 12px -> offset 4, spread 12 (padded symmetrically).
 const SHADOW_OFFSET_Y: f32 = 4.0;
 const SHADOW_BLUR: f32 = 12.0;
-// Vertical gap below the caret (logical px), tightened from 8 to 5 (4..6).
-const CARET_GAP: f32 = 5.0;
+/// Gap between the bubble's bottom edge and the work-area bottom (the
+/// taskbar top edge), in logical px (scaled by DPI).
+const BOTTOM_GAP: f32 = 24.0;
 /// First-use hint shown right of the result on the first bubble of the
 /// process lifetime (in-memory only, never written anywhere).
 const HINT_TEXT: &str = "空格";
@@ -193,8 +193,6 @@ pub struct Bubble {
     win_w: i32,
     win_h: i32,
     final_pos: POINT,
-    anchor_pt: POINT,
-    caret_rect: Option<RECT>,
     dpi: u32,
     dark: bool,
     reduced_motion: bool,
@@ -231,8 +229,6 @@ impl Bubble {
             win_w: 0,
             win_h: 0,
             final_pos: POINT { x: 0, y: 0 },
-            anchor_pt: POINT { x: 0, y: 0 },
-            caret_rect: None,
             dpi: 96,
             dark: true,
             reduced_motion: false,
@@ -431,64 +427,11 @@ impl Bubble {
         let _ = ReleaseDC(None, screen_dc);
     }
 
-    fn measure_caret(fg: HWND) -> (Option<RECT>, POINT) {
+    /// Work area and effective DPI of the monitor the window `fg` is on
+    /// (nearest monitor; a null handle falls back to the primary monitor).
+    fn monitor_work_info(fg: HWND) -> (RECT, u32) {
         unsafe {
-            let mut caret_rect: Option<RECT> = None;
-            let tid = GetWindowThreadProcessId(fg, None);
-            if tid != 0 {
-                let mut gti = GUITHREADINFO {
-                    cbSize: size_of::<GUITHREADINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetGUIThreadInfo(tid, &mut gti).is_ok()
-                    && !gti.hwndCaret.0.is_null()
-                    && gti.rcCaret.bottom > gti.rcCaret.top
-                    && gti.rcCaret.right >= gti.rcCaret.left
-                {
-                    let rc = gti.rcCaret;
-                    let mut tl = POINT { x: rc.left, y: rc.top };
-                    let mut br = POINT { x: rc.left, y: rc.bottom };
-                    let ok1 = ClientToScreen(gti.hwndCaret, &mut tl).as_bool();
-                    let ok2 = ClientToScreen(gti.hwndCaret, &mut br).as_bool();
-                    if ok1 && ok2 {
-                        // 迟滞：过滤明显异常（离屏或超高）的插入符
-                        let h = (br.y - tl.y).abs();
-                        if h > 0 && h <= 300 && br.x > -30000 && br.y > -30000 && br.x < 30000 && br.y < 30000 {
-                            caret_rect = Some(RECT {
-                                left: tl.x,
-                                top: tl.y,
-                                right: tile(br.x, tl.x),
-                                bottom: br.y,
-                            });
-                        }
-                    }
-                }
-            }
-            // Self-drawn editors (Chrome/Edge/VSCode/Electron/Qt) expose no
-            // Win32 caret: ask the caret worker chain (UIA TextPattern on
-            // the focused element, then MSAA OBJID_CARET for Chromium/
-            // Electron, then the Qt chat-editor geometry estimate; bounded
-            // wait, any failure silently falls through).
-            if caret_rect.is_none() {
-                caret_rect = uia::focused_caret_rect(fg);
-            }
-            let mut caret_pt = POINT { x: 0, y: 0 };
-            if let Some(cr) = caret_rect {
-                caret_pt = POINT { x: cr.left, y: cr.bottom };
-            } else {
-                // 回退：鼠标附近（再由 place() 退到活动窗口右下）
-                let mut cur = POINT { x: 0, y: 0 };
-                if GetCursorPos(&mut cur).is_ok() {
-                    caret_pt = cur;
-                }
-            }
-            (caret_rect, caret_pt)
-        }
-    }
-
-    fn monitor_info_at(pt: POINT) -> (RECT, u32) {
-        unsafe {
-            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -510,66 +453,17 @@ impl Bubble {
         }
     }
 
-    fn clamp_pos(x: i32, y: i32, w: i32, h: i32, work: RECT, margin: i32) -> (i32, i32) {
-        let min_x = work.left + margin;
-        let min_y = work.top + margin;
-        let max_x = (work.right - margin - w).max(min_x);
-        let max_y = (work.bottom - margin - h).max(min_y);
-        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
-    }
-
-    /// 根据插入符/鼠标/活动窗口计算胶囊最终位置，并设定窗口最终位置。
-    fn place(&mut self, fg: HWND, work: RECT, scale: f32) {
-        let gap = (CARET_GAP * scale).round() as i32;
+    /// 固定位置：气泡窗口水平居中于工作区，下缘距工作区底边（任务栏上沿）
+    /// 24 逻辑像素（按 DPI 缩放），放不下时夹紧到工作区内。
+    fn place(&mut self, work: RECT, scale: f32) {
         let margin = self.shadow_pad + (4.0 * scale).round() as i32;
-        let (mut x, mut y);
-        if let Some(cr) = self.caret_rect {
-            // Caret path (system caret or UIA): horizontal x = caret left
-            // (= text cursor position right after '='), vertically below the
-            // caret with a tight gap; flip above if it does not fit.
-            x = cr.left;
-            let below = cr.bottom + gap;
-            if below + self.card_h <= work.bottom - margin {
-                y = below;
-            } else {
-                y = cr.top - gap - self.card_h;
-            }
-            let (cx, cy) = Self::clamp_pos(x, y, self.card_w, self.card_h, work, margin);
-            x = cx;
-            y = cy;
-        } else {
-            // 回退 1：鼠标附近；回退 2：活动窗口右下角
-            let cur = self.anchor_pt;
-            let near_cursor = cur.x != 0 || cur.y != 0;
-            if near_cursor && point_in_rect(cur, work) {
-                x = cur.x + (14.0 * scale).round() as i32;
-                y = cur.y + (20.0 * scale).round() as i32;
-            } else if !fg.0.is_null() {
-                let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                if unsafe { GetWindowRect(fg, &mut wr) }.is_ok() {
-                    x = wr.right - self.card_w - (32.0 * scale).round() as i32;
-                    y = wr.bottom - self.card_h - (72.0 * scale).round() as i32;
-                } else {
-                    x = work.right - self.card_w - margin;
-                    y = work.bottom - self.card_h - margin;
-                }
-            } else {
-                x = work.right - self.card_w - margin;
-                y = work.bottom - self.card_h - margin;
-            }
-            let (cx, cy) = Self::clamp_pos(x, y, self.card_w, self.card_h, work, margin);
-            x = cx;
-            y = cy;
-        }
-        self.final_pos = POINT {
-            x: x - self.shadow_pad,
-            y: y - self.shadow_pad,
-        };
+        let (x, y) = fixed_bottom_pos(work, self.win_w, self.win_h, scale, margin);
+        self.final_pos = POINT { x, y };
         self.card_rect = RECT {
-            left: x,
-            top: y,
-            right: x + self.card_w,
-            bottom: y + self.card_h,
+            left: x + self.shadow_pad,
+            top: y + self.shadow_pad,
+            right: x + self.shadow_pad + self.card_w,
+            bottom: y + self.shadow_pad + self.card_h,
         };
     }
 
@@ -789,21 +683,13 @@ impl Bubble {
             self.show_hint = self.first_hint.take();
             self.hover = false;
             self.tracking_leave = false;
-            let (caret_rect, anchor_pt) = Self::measure_caret(fg);
-            self.caret_rect = caret_rect;
-            self.anchor_pt = anchor_pt;
-            let monitor_pt = if let Some(cr) = caret_rect {
-                POINT { x: cr.left, y: cr.bottom }
-            } else {
-                anchor_pt
-            };
-            let (work, dpi) = Self::monitor_info_at(monitor_pt);
+            let (work, dpi) = Self::monitor_work_info(fg);
             self.dpi = dpi;
             let scale = dpi as f32 / 96.0;
             if !self.render(payload, scale) {
                 return false;
             }
-            self.place(fg, work, scale);
+            self.place(work, scale);
             self.payload = Some(payload);
             self.visible = true;
 
@@ -851,16 +737,11 @@ impl Bubble {
         unsafe {
             self.dark = !theme::apps_use_light_theme();
             let fg = GetForegroundWindow();
-            let monitor_pt = if let Some(cr) = self.caret_rect {
-                POINT { x: cr.left, y: cr.bottom }
-            } else {
-                self.anchor_pt
-            };
-            let (work, dpi) = Self::monitor_info_at(monitor_pt);
+            let (work, dpi) = Self::monitor_work_info(fg);
             self.dpi = dpi;
             let scale = dpi as f32 / 96.0;
             if self.render(payload, scale) {
-                self.place(fg, work, scale);
+                self.place(work, scale);
                 self.anim_start = None;
                 if self.anim_timer {
                     let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
@@ -998,13 +879,20 @@ impl Drop for Bubble {
     }
 }
 
-/// 辅助：让卡片右边至少比左坐标大 2px（插入符宽度）
-fn tile(x: i32, left: i32) -> i32 {
-    if x <= left {
-        left + 2
-    } else {
-        x
-    }
+/// 固定位置纯函数：给定目标显示器工作区 `work`、气泡窗口尺寸（卡片 +
+/// 阴影边距）`w`/`h`、DPI 缩放 `scale` 与工作区边距 `margin`，返回窗口
+/// 左上角 (x, y)：水平居中于工作区，下缘距工作区底边（任务栏上沿）
+/// `BOTTOM_GAP` 逻辑像素（按 DPI 缩放为物理像素）；窗口放不下时夹紧到
+/// 工作区内（沿用 clamp 思路，放不下时钉在允许区域左上角）。
+fn fixed_bottom_pos(work: RECT, w: i32, h: i32, scale: f32, margin: i32) -> (i32, i32) {
+    let bottom_gap = (BOTTOM_GAP * scale).round() as i32;
+    let x = work.left + (work.right - work.left - w) / 2;
+    let y = work.bottom - bottom_gap - h;
+    let min_x = work.left + margin;
+    let min_y = work.top + margin;
+    let max_x = (work.right - margin - w).max(min_x);
+    let max_y = (work.bottom - margin - h).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
 unsafe extern "system" fn bubble_wndproc(
@@ -1190,6 +1078,69 @@ mod tests {
         assert_eq!(result_text(Payload::Error("括号不匹配")), "null");
         assert_eq!(result_text(Payload::Success(FixedStr::from_ascii("12"))), "12");
         assert_eq!(ERROR_RESULT_TEXT, "null");
+    }
+
+    fn work_1080p() -> RECT {
+        // Typical primary monitor with a 40px taskbar: work area excludes it.
+        RECT { left: 0, top: 0, right: 1920, bottom: 1040 }
+    }
+
+    #[test]
+    fn fixed_pos_is_horizontally_centered() {
+        let work = work_1080p();
+        let (x, y) = fixed_bottom_pos(work, 60, 60, 1.0, 20);
+        // centered: (1920 - 60) / 2 = 930
+        assert_eq!(x, 930);
+        assert_eq!(x + 60, 990); // mid of the window == mid of the work area
+        assert_eq!((x + 30) * 2, work.left + work.right);
+        assert_eq!(y, 1040 - 24 - 60);
+    }
+
+    #[test]
+    fn fixed_pos_bottom_edge_is_24_logical_px_above_work_bottom() {
+        let work = work_1080p();
+        // 96 DPI: exactly 24 physical px above the taskbar top edge
+        let (_, y) = fixed_bottom_pos(work, 60, 60, 1.0, 20);
+        assert_eq!(y + 60, work.bottom - 24);
+        // off-origin monitor work area: the gap is measured from work.bottom
+        let work2 = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        let (x2, y2) = fixed_bottom_pos(work2, 60, 60, 1.0, 20);
+        assert_eq!(x2, -1920 + (1920 - 60) / 2);
+        assert_eq!(y2 + 60, work2.bottom - 24);
+    }
+
+    #[test]
+    fn fixed_pos_scales_bottom_gap_with_dpi() {
+        let work = work_1080p();
+        // 150% DPI: the 24 logical px gap becomes 36 physical px
+        let (x, y) = fixed_bottom_pos(work, 90, 90, 1.5, 30);
+        assert_eq!(y + 90, work.bottom - 36);
+        // centered on physical pixels
+        assert_eq!(x, (1920 - 90) / 2);
+        // 200% DPI: 48 physical px
+        let (_, y2) = fixed_bottom_pos(work, 120, 120, 2.0, 40);
+        assert_eq!(y2 + 120, work.bottom - 48);
+    }
+
+    #[test]
+    fn fixed_pos_clamps_when_window_exceeds_work_area() {
+        let work = work_1080p();
+        // wider and taller than the work area: pinned to the allowed band's
+        // top-left corner (max_* collapse onto min_*), fully inside the work area
+        let margin = 20;
+        let (x, y) = fixed_bottom_pos(work, 3000, 2000, 1.0, margin);
+        assert_eq!(x, work.left + margin);
+        assert_eq!(y, work.top + margin);
+        assert!(x + 3000 > work.right && y + 2000 > work.bottom); // still does not fit
+        // barely taller than the gap allows (fits vertically only at min_y):
+        // h = 1040 - 24 - 20 + 1
+        let h = work.bottom - 24 - margin + 1;
+        let (_, y2) = fixed_bottom_pos(work, 60, h, 1.0, margin);
+        assert_eq!(y2, work.top + margin);
+        // normal size near the limit still honors the gap exactly
+        let h_ok = work.bottom - 24 - margin;
+        let (_, y3) = fixed_bottom_pos(work, 60, h_ok, 1.0, margin);
+        assert_eq!(y3 + h_ok, work.bottom - 24);
     }
 }
 
