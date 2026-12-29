@@ -103,6 +103,23 @@ impl Session {
         self.bubble = Some(payload);
     }
 
+    /// Seed the tracking buffer with the exact text that was actually inserted
+    /// into the target window after a successful result insert, so continued
+    /// typing continues the calculation (insert `1` after `7/7=`, then `-1=`
+    /// evaluates `1-1` -> `0`, matching what is now on screen).
+    ///
+    /// The platform layer must call this only when the insert really succeeded
+    /// (see `WM_INSERT` in `main.rs`): `activate` already cleared the buffer, so
+    /// a failed insert leaves it empty -- no phantom continuation when nothing
+    /// was inserted on screen. Input goes through the same 128-char rolling
+    /// `push` as typed characters; a result is at most 48 chars, so it fits.
+    pub fn seed_buffer(&mut self, text: &str) {
+        self.clear_buffer();
+        for c in text.chars() {
+            self.push(c);
+        }
+    }
+
     fn push(&mut self, c: char) {
         if self.len == MAX_LEN {
             // 丢弃最旧字符，保留最近 128 个
@@ -663,5 +680,145 @@ mod tests {
         assert_eq!(s.buffer(), &['7']);
         let t = s.on_event(Event::Char('='));
         assert_eq!(t.show, Some(success("7")));
+    }
+
+    // --- Continuation after a successful insert (v0.3.1) ---
+
+    /// Helper: simulate a successful insert of `text` (platform layer calls
+    /// `seed_buffer` only after `insert_text` returned true).
+    fn insert_ok(s: &mut Session, text: &str) {
+        s.seed_buffer(text);
+    }
+
+    #[test]
+    fn continuation_after_inserted_result() {
+        // 7/7= -> Space inserts 1 -> seed "1" -> -1= evaluates 1-1 -> 0
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "7/7=", &mut out);
+        assert_eq!(s.bubble(), Some(success("1")));
+        let t = s.on_event(Event::Space);
+        assert_eq!(t.insert, Some(FixedStr::from_ascii("1")));
+        insert_ok(&mut s, "1");
+        assert_eq!(s.buffer(), &['1']);
+        let mut out = Vec::new();
+        feed(&mut s, "-1=", &mut out);
+        assert_eq!(s.bubble(), Some(success("0")));
+
+        // Insert 1, then type 5= -> 15 (matches screen text 7/7=15=)
+        let mut s = Session::new();
+        feed(&mut s, "7/7=", &mut out);
+        s.on_event(Event::Space);
+        insert_ok(&mut s, "1");
+        feed(&mut s, "5=", &mut out);
+        assert_eq!(s.bubble(), Some(success("15")));
+
+        // Insert 1, then type +5= -> 6
+        let mut s = Session::new();
+        feed(&mut s, "7/7=", &mut out);
+        s.on_event(Event::Space);
+        insert_ok(&mut s, "1");
+        feed(&mut s, "+5=", &mut out);
+        assert_eq!(s.bubble(), Some(success("6")));
+    }
+
+    #[test]
+    fn continuation_negative_and_decimal_seed() {
+        // 1-2= inserts -1, then +5= evaluates -1+5 -> 4
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "1-2=", &mut out);
+        assert_eq!(s.bubble(), Some(success("-1")));
+        s.on_event(Event::Space);
+        insert_ok(&mut s, "-1");
+        feed(&mut s, "+5=", &mut out);
+        assert_eq!(s.bubble(), Some(success("4")));
+
+        // 1/3= inserts 0.33333, then *3= continues with the same calc result
+        let mut s = Session::new();
+        feed(&mut s, "1/3=", &mut out);
+        let t = s.on_event(Event::Space);
+        assert_eq!(t.insert, Some(FixedStr::from_ascii("0.33333")));
+        insert_ok(&mut s, "0.33333");
+        assert_eq!(s.buffer(), &['0', '.', '3', '3', '3', '3', '3']);
+        feed(&mut s, "*3=", &mut out);
+        // Assert against calc itself so the test tracks actual precision.
+        let expr: Vec<char> = "0.33333*3".chars().collect();
+        let expect = calc::evaluate(&expr).ok();
+        assert_eq!(s.bubble(), expect.map(Payload::Success));
+    }
+
+    #[test]
+    fn click_insert_seeds_continuation() {
+        // 3*4= -> ClickBubble inserts 12 -> +2= evaluates 12+2 -> 14
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "3*4=", &mut out);
+        let t = s.on_event(Event::ClickBubble);
+        assert_eq!(t.insert, Some(FixedStr::from_ascii("12")));
+        insert_ok(&mut s, "12");
+        feed(&mut s, "+2=", &mut out);
+        assert_eq!(s.bubble(), Some(success("14")));
+    }
+
+    #[test]
+    fn error_bubble_insert_keeps_old_behavior() {
+        // 1/0= error bubble: Space closes without insert, buffer stays empty
+        // (no seed), so -1= starts fresh and shows -1.
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "1/0=", &mut out);
+        let t = s.on_event(Event::Space);
+        assert_eq!(t.insert, None);
+        assert!(s.buffer().is_empty());
+        feed(&mut s, "-1=", &mut out);
+        assert_eq!(s.bubble(), Some(success("-1")));
+    }
+
+    #[test]
+    fn typing_without_insert_restarts_buffer() {
+        // 7/7= then typing -1= directly (no Space / click): the Char event
+        // closes the bubble and clears the old buffer, -1= -> -1 (unchanged).
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "7/7=", &mut out);
+        assert_eq!(s.bubble(), Some(success("1")));
+        feed(&mut s, "-1=", &mut out);
+        assert_eq!(s.bubble(), Some(success("-1")));
+    }
+
+    #[test]
+    fn failed_insert_leaves_buffer_empty() {
+        // Insert reported failure (platform layer never calls seed_buffer):
+        // the buffer stays empty (activate cleared it) and later input starts
+        // fresh, so the tracker never claims a continuation that is not on
+        // screen.
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "3*4=", &mut out);
+        let t = s.on_event(Event::Space);
+        assert_eq!(t.insert, Some(FixedStr::from_ascii("12")));
+        // No seed_buffer call: simulated insert failure.
+        assert!(s.buffer().is_empty());
+        feed(&mut s, "5=", &mut out);
+        assert_eq!(s.bubble(), Some(success("5")));
+    }
+
+    #[test]
+    fn paste_after_seed_continues() {
+        // Insert 1, then paste -1 (pasted text appends to the seeded buffer;
+        // `=` inside pasted text stays a non-triggering boundary, unchanged),
+        // then type = -> 1-1 -> 0.
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "7/7=", &mut out);
+        s.on_event(Event::Space);
+        insert_ok(&mut s, "1");
+        let t = s.on_paste("-1");
+        assert!(t.pass && !t.hide && t.show.is_none());
+        assert_eq!(s.buffer(), &['1', '-', '1']);
+        let t = s.on_event(Event::Char('='));
+        assert_eq!(t.show, Some(success("0")));
+        assert_eq!(s.bubble(), Some(success("0")));
     }
 }

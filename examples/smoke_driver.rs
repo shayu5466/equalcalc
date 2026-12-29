@@ -181,6 +181,16 @@ fn set_edit_text(edit: HWND, s: &str) {
     ms(30);
 }
 
+/// Start a case with a clean tracker buffer. Since v0.3.1 a successful insert
+/// seeds the buffer with the inserted result (continuation), so cases must not
+/// rely on the old "insert clears the buffer" side effect; Esc clears the
+/// session buffer and is harmless to the EDIT control.
+fn begin_case(edit: HWND) {
+    set_edit_text(edit, "");
+    send_vk(VK_ESCAPE.0);
+    ms(60);
+}
+
 fn find_bubble() -> HWND {
     unsafe { FindWindowW(w!("EqualCalcBubble"), PCWSTR::null()).unwrap_or(HWND(core::ptr::null_mut())) }
 }
@@ -565,7 +575,7 @@ fn main() {
     }
 
     // 1) 3*4= → 气泡显示，空格吞掉并插入 12
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("3*4=");
     ms(250);
     let br = bubble_rect();
@@ -578,7 +588,7 @@ fn main() {
     pass!(fg() == target_hwnd, "space_keeps_focus", String::new());
 
     // 2) 1/0= 错误气泡；空格只关闭不插入
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("1/0=");
     ms(250);
     pass!(bubble_visible(), "error_shows_bubble", format!("text={:?}", edit_text(edit)));
@@ -588,7 +598,7 @@ fn main() {
     pass!(edit_text(edit) == "1/0=", "error_no_insert", format!("text={:?}", edit_text(edit)));
 
     // 3) Esc 关闭；清空缓冲后单个 = 不再弹
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("3*4=");
     ms(200);
     let vis_before_esc = bubble_visible();
@@ -600,7 +610,7 @@ fn main() {
     pass!(!bubble_visible(), "esc_clears_buffer", format!("text={:?}", edit_text(edit)));
 
     // 4) 点击成功气泡：插入且不抢焦点
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("3*4=");
     ms(250);
     let br = bubble_rect();
@@ -611,7 +621,7 @@ fn main() {
     pass!(fg() == target_hwnd, "click_keeps_focus", format!("fg={:?}", fg().0));
 
     // 5) 点击错误气泡：只关闭不插入
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("3+=");
     ms(250);
     let br = bubble_rect();
@@ -622,7 +632,7 @@ fn main() {
     pass!(fg() == target_hwnd, "error_click_keeps_focus", String::new());
 
     // 6) 退格：3*45 ← Backspace → 3*4=12
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("3*45");
     send_vk(VK_BACK.0);
     ms(100);
@@ -634,7 +644,7 @@ fn main() {
     pass!(edit_text(edit) == "3*4=12", "backspace_inserts", format!("text={:?}", edit_text(edit)));
 
     // 7) x 边界：box3*4= → 12
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("box3*4=");
     ms(250);
     pass!(bubble_visible(), "x_boundary_bubble", format!("text={:?}", edit_text(edit)));
@@ -643,7 +653,7 @@ fn main() {
     pass!(edit_text(edit) == "box3*4=12", "x_boundary_inserts", format!("text={:?}", edit_text(edit)));
 
     // 8) 连续两个 =：第二个关闭气泡且不再弹；随后空格正常输入
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("3*4==");
     ms(250);
     pass!(!bubble_visible(), "double_equals_closes", format!("text={:?}", edit_text(edit)));
@@ -652,7 +662,7 @@ fn main() {
     pass!(edit_text(edit) == "3*4== ", "double_equals_space_passthrough", format!("text={:?}", edit_text(edit)));
 
     // 9) 鼠标点击气泡外清空缓冲
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("3*4");
     click_at(tr.left + 90, tr.bottom - 45);
     ms(150);
@@ -661,7 +671,7 @@ fn main() {
     pass!(!bubble_visible(), "outside_click_clears", format!("text={:?}", edit_text(edit)));
 
     // 10) 错误气泡仅显示原算式与 null 结果胶囊（成功/错误同版式同配色），视觉由 --demo=error 截图验证；这里再验证带空格表达式
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("3 * 4 =");
     ms(250);
     pass!(bubble_visible(), "spaces_bubble", format!("text={:?}", edit_text(edit)));
@@ -670,7 +680,7 @@ fn main() {
     pass!(edit_text(edit) == "3 * 4 =12", "spaces_inserts", format!("text={:?}", edit_text(edit)));
 
     // 11) 键盘粘贴链路：剪贴板放 111，Ctrl+V 粘贴，手敲 *6= → 气泡 666，空格插入
-    set_edit_text(edit, "");
+    begin_case(edit);
     clipboard_set_text("111");
     send_modified(VK_CONTROL.0, VK_V.0);
     ms(300);
@@ -683,7 +693,7 @@ fn main() {
     pass!(edit_text(edit) == "111*6=666", "paste_ctrl_v_inserts", format!("text={:?}", edit_text(edit)));
 
     // 12) 粘贴保留粘贴前输入：手敲 12+ 再粘贴 111 再敲 *6= → 678
-    set_edit_text(edit, "");
+    begin_case(edit);
     type_text("12+");
     clipboard_set_text("111");
     send_modified(VK_CONTROL.0, VK_V.0);
@@ -696,7 +706,7 @@ fn main() {
     pass!(edit_text(edit) == "12+111*6=678", "paste_prefix_inserts", format!("text={:?}", edit_text(edit)));
 
     // 13) Shift+Insert 粘贴链路：剪贴板放 7，Shift+Insert，手敲 *3= → 21
-    set_edit_text(edit, "");
+    begin_case(edit);
     clipboard_set_text("7");
     send_modified(VK_SHIFT.0, VK_INSERT.0);
     ms(300);
@@ -707,6 +717,21 @@ fn main() {
     send_vk(VK_SPACE.0);
     ms(450);
     pass!(edit_text(edit) == "7*3=21", "paste_shift_insert_inserts", format!("text={:?}", edit_text(edit)));
+
+    // 14) 插入接续：7/7= → 空格插入 1 → 续敲 -1= → 气泡 0 → 空格插入（7/7=1-1=0）
+    begin_case(edit);
+    type_text("7/7=");
+    ms(250);
+    pass!(bubble_visible(), "continuation_first_bubble", format!("text={:?}", edit_text(edit)));
+    send_vk(VK_SPACE.0);
+    ms(450);
+    pass!(edit_text(edit) == "7/7=1", "continuation_first_inserts", format!("text={:?}", edit_text(edit)));
+    type_text("-1=");
+    ms(250);
+    pass!(bubble_visible(), "continuation_follow_bubble", format!("text={:?}", edit_text(edit)));
+    send_vk(VK_SPACE.0);
+    ms(450);
+    pass!(edit_text(edit) == "7/7=1-1=0", "continuation_follow_inserts", format!("text={:?}", edit_text(edit)));
 
     // 粘贴用例覆盖了剪贴板：按需恢复哨兵，供结尾的剪贴板恢复断言使用
     if clipboard_files_test {
@@ -740,7 +765,7 @@ fn main() {
             if i == 100 {
                 break;
             }
-            set_edit_text(edit, "");
+            begin_case(edit);
             type_text("3*4=");
             let shown = wait_until(bubble_visible, 600);
             send_vk(VK_ESCAPE.0);
