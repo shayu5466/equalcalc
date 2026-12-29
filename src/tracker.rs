@@ -64,6 +64,11 @@ pub struct Session {
     /// 缓冲曾因超过 128 字符而丢弃最旧字符。
     dropped: bool,
     bubble: Option<Payload>,
+    /// Snapshot of the buffer taken when a result insert is armed (`activate`),
+    /// before the buffer is cleared. The platform layer confirms the outcome:
+    /// `seed_buffer` on success (buffer becomes `prefix + '=' + result`,
+    /// mirroring the screen text) or `abort_insert` on failure (discarded).
+    insert_prefix: Option<([char; MAX_LEN], usize)>,
 }
 
 impl Session {
@@ -73,6 +78,7 @@ impl Session {
             len: 0,
             dropped: false,
             bubble: None,
+            insert_prefix: None,
         }
     }
 
@@ -103,21 +109,41 @@ impl Session {
         self.bubble = Some(payload);
     }
 
-    /// Seed the tracking buffer with the exact text that was actually inserted
-    /// into the target window after a successful result insert, so continued
-    /// typing continues the calculation (insert `1` after `7/7=`, then `-1=`
-    /// evaluates `1-1` -> `0`, matching what is now on screen).
+    /// Seed the tracking buffer so it mirrors the text the target window now
+    /// shows after a successful result insert: the pre-insert buffer (the
+    /// expression the user typed, e.g. `3*3`), then the `=` that triggered the
+    /// bubble, then the inserted result (e.g. `9`) -> `3*3=9`. Backspace pops
+    /// one char per key, so the buffer stays in sync with whatever is left on
+    /// screen: backspacing `*3=9` leaves `3`, and typing `*3=` re-evaluates
+    /// `3*3` -> `9`. The `=` is only a boundary for `extract_expression`, so
+    /// continued typing keeps evaluating the text after the last `=` (v0.3.1
+    /// continuation semantics: insert `1` after `7/7=`, then `-1=` -> `0`).
     ///
     /// The platform layer must call this only when the insert really succeeded
-    /// (see `WM_INSERT` in `main.rs`): `activate` already cleared the buffer, so
-    /// a failed insert leaves it empty -- no phantom continuation when nothing
-    /// was inserted on screen. Input goes through the same 128-char rolling
-    /// `push` as typed characters; a result is at most 48 chars, so it fits.
+    /// (see `WM_INSERT` in `main.rs`); on failure it calls `abort_insert`
+    /// instead, so nothing that is not on screen is ever seeded. Input goes
+    /// through the same 128-char rolling `push` as typed characters; a result
+    /// is at most 48 chars, so prefix + `=` + result rolls the oldest chars out
+    /// only when the screen text itself exceeds the buffer capacity.
     pub fn seed_buffer(&mut self, text: &str) {
         self.clear_buffer();
+        if let Some((pbuf, plen)) = self.insert_prefix.take() {
+            for &c in &pbuf[..plen] {
+                self.push(c);
+            }
+            self.push('=');
+        }
         for c in text.chars() {
             self.push(c);
         }
+    }
+
+    /// Discard the armed insert prefix when the insert failed or was skipped:
+    /// the screen does not contain `prefix=result`, so the buffer stays empty
+    /// and continued typing must not claim a phantom continuation.
+    pub fn abort_insert(&mut self) {
+        self.insert_prefix = None;
+        self.clear_buffer();
     }
 
     fn push(&mut self, c: char) {
@@ -239,12 +265,15 @@ impl Session {
         t
     }
 
-    /// 按空格或点击气泡：成功则取出结果并关闭清空，错误只关闭清空。
+    /// 按空格或点击气泡：成功则取出结果并关闭，错误只关闭。成功插入 armed 时
+    /// 把当前缓冲快照进 `insert_prefix`（等平台层用 `seed_buffer`/`abort_insert`
+    /// 确认插入结果），缓冲本身照旧清空——插入未确认前不保留旧表达式。
     fn activate(&mut self, t: &mut Transition) {
         if let Some(payload) = self.bubble.take() {
             t.hide = true;
             if let Payload::Success(r) = payload {
                 t.insert = Some(r);
+                self.insert_prefix = (self.len > 0).then_some((self.buf, self.len));
             }
         }
         self.clear_buffer();
@@ -692,7 +721,8 @@ mod tests {
 
     #[test]
     fn continuation_after_inserted_result() {
-        // 7/7= -> Space inserts 1 -> seed "1" -> -1= evaluates 1-1 -> 0
+        // 7/7= -> Space inserts 1 -> seed "7/7=1" (mirrors the screen) -> -1=
+        // evaluates the tail after the last '=': 1-1 -> 0
         let mut s = Session::new();
         let mut out = Vec::new();
         feed(&mut s, "7/7=", &mut out);
@@ -700,12 +730,12 @@ mod tests {
         let t = s.on_event(Event::Space);
         assert_eq!(t.insert, Some(FixedStr::from_ascii("1")));
         insert_ok(&mut s, "1");
-        assert_eq!(s.buffer(), &['1']);
+        assert_eq!(s.buffer(), &['7', '/', '7', '=', '1']);
         let mut out = Vec::new();
         feed(&mut s, "-1=", &mut out);
         assert_eq!(s.bubble(), Some(success("0")));
 
-        // Insert 1, then type 5= -> 15 (matches screen text 7/7=15=)
+        // Insert 1, then type 5= -> 15 (tail after the last '=' is 15)
         let mut s = Session::new();
         feed(&mut s, "7/7=", &mut out);
         s.on_event(Event::Space);
@@ -724,13 +754,14 @@ mod tests {
 
     #[test]
     fn continuation_negative_and_decimal_seed() {
-        // 1-2= inserts -1, then +5= evaluates -1+5 -> 4
+        // 1-2= inserts -1, then +5= evaluates the tail -1+5 -> 4
         let mut s = Session::new();
         let mut out = Vec::new();
         feed(&mut s, "1-2=", &mut out);
         assert_eq!(s.bubble(), Some(success("-1")));
         s.on_event(Event::Space);
         insert_ok(&mut s, "-1");
+        assert_eq!(s.buffer(), &['1', '-', '2', '=', '-', '1']);
         feed(&mut s, "+5=", &mut out);
         assert_eq!(s.bubble(), Some(success("4")));
 
@@ -740,7 +771,10 @@ mod tests {
         let t = s.on_event(Event::Space);
         assert_eq!(t.insert, Some(FixedStr::from_ascii("0.33333")));
         insert_ok(&mut s, "0.33333");
-        assert_eq!(s.buffer(), &['0', '.', '3', '3', '3', '3', '3']);
+        assert_eq!(
+            s.buffer(),
+            &['1', '/', '3', '=', '0', '.', '3', '3', '3', '3', '3']
+        );
         feed(&mut s, "*3=", &mut out);
         // Assert against calc itself so the test tracks actual precision.
         let expr: Vec<char> = "0.33333*3".chars().collect();
@@ -788,27 +822,38 @@ mod tests {
     }
 
     #[test]
-    fn failed_insert_leaves_buffer_empty() {
-        // Insert reported failure (platform layer never calls seed_buffer):
-        // the buffer stays empty (activate cleared it) and later input starts
-        // fresh, so the tracker never claims a continuation that is not on
-        // screen.
+    fn failed_insert_aborts_and_leaves_buffer_empty() {
+        // Insert reported failure: the platform layer calls `abort_insert`,
+        // the armed prefix is discarded and the buffer stays empty, so later
+        // input starts fresh and the tracker never claims a continuation that
+        // is not on screen.
         let mut s = Session::new();
         let mut out = Vec::new();
         feed(&mut s, "3*4=", &mut out);
         let t = s.on_event(Event::Space);
         assert_eq!(t.insert, Some(FixedStr::from_ascii("12")));
-        // No seed_buffer call: simulated insert failure.
+        // Simulated insert failure: platform layer calls abort_insert.
+        s.abort_insert();
         assert!(s.buffer().is_empty());
         feed(&mut s, "5=", &mut out);
         assert_eq!(s.bubble(), Some(success("5")));
+
+        // A later successful insert must not pick up the stale aborted prefix.
+        let mut s = Session::new();
+        feed(&mut s, "7/7=", &mut out);
+        s.on_event(Event::Space);
+        s.abort_insert();
+        feed(&mut s, "7/7=", &mut out);
+        s.on_event(Event::Space);
+        insert_ok(&mut s, "1");
+        assert_eq!(s.buffer(), &['7', '/', '7', '=', '1']);
     }
 
     #[test]
     fn paste_after_seed_continues() {
         // Insert 1, then paste -1 (pasted text appends to the seeded buffer;
         // `=` inside pasted text stays a non-triggering boundary, unchanged),
-        // then type = -> 1-1 -> 0.
+        // then type = -> tail 1-1 -> 0.
         let mut s = Session::new();
         let mut out = Vec::new();
         feed(&mut s, "7/7=", &mut out);
@@ -816,9 +861,83 @@ mod tests {
         insert_ok(&mut s, "1");
         let t = s.on_paste("-1");
         assert!(t.pass && !t.hide && t.show.is_none());
-        assert_eq!(s.buffer(), &['1', '-', '1']);
+        assert_eq!(s.buffer(), &['7', '/', '7', '=', '1', '-', '1']);
         let t = s.on_event(Event::Char('='));
         assert_eq!(t.show, Some(success("0")));
         assert_eq!(s.bubble(), Some(success("0")));
+    }
+
+    // --- Buffer mirrors the screen after an insert (v0.3.2) ---
+
+    #[test]
+    fn bug_repro_backspace_after_insert() {
+        // Exact user report: 3*3= -> Space inserts 9 (screen 3*3=9) -> 4
+        // backspaces delete *3=9 (screen 3) -> typing *3= must bubble 9 again.
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "3*3=", &mut out);
+        assert_eq!(s.bubble(), Some(success("9")));
+        let t = s.on_event(Event::Space);
+        assert_eq!(t.insert, Some(FixedStr::from_ascii("9")));
+        insert_ok(&mut s, "9");
+        assert_eq!(s.buffer(), &['3', '*', '3', '=', '9']);
+        for _ in 0..4 {
+            s.on_event(Event::Backspace);
+        }
+        assert_eq!(s.buffer(), &['3']);
+        let mut out = Vec::new();
+        feed(&mut s, "*3=", &mut out);
+        assert_eq!(s.bubble(), Some(success("9")));
+    }
+
+    #[test]
+    fn backspace_variants_after_insert() {
+        // Delete just the result: buffer 3*3= -> typing 4= evaluates tail 4.
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        feed(&mut s, "3*3=", &mut out);
+        s.on_event(Event::Space);
+        insert_ok(&mut s, "9");
+        s.on_event(Event::Backspace);
+        assert_eq!(s.buffer(), &['3', '*', '3', '=']);
+        feed(&mut s, "4=", &mut out);
+        assert_eq!(s.bubble(), Some(success("4")));
+
+        // Delete the result and the '=': buffer 3*3 -> a bare = re-evaluates 9.
+        let mut s = Session::new();
+        feed(&mut s, "3*3=", &mut out);
+        s.on_event(Event::Space);
+        insert_ok(&mut s, "9");
+        s.on_event(Event::Backspace);
+        s.on_event(Event::Backspace);
+        assert_eq!(s.buffer(), &['3', '*', '3']);
+        let t = s.on_event(Event::Char('='));
+        assert_eq!(t.show, Some(success("9")));
+
+        // Backspace into the original expression: 7/7=1 minus 4 chars -> 7,
+        // then *2= evaluates 7*2 -> 14.
+        let mut s = Session::new();
+        feed(&mut s, "7/7=", &mut out);
+        s.on_event(Event::Space);
+        insert_ok(&mut s, "1");
+        for _ in 0..4 {
+            s.on_event(Event::Backspace);
+        }
+        assert_eq!(s.buffer(), &['7']);
+        feed(&mut s, "*2=", &mut out);
+        assert_eq!(s.bubble(), Some(success("14")));
+    }
+
+    #[test]
+    fn demo_style_insert_with_empty_prefix() {
+        // A bubble set without typed input (demo `set_bubble`): the prefix
+        // snapshot is empty, so the seed is just the inserted result with no
+        // synthetic '=' (the screen only received the result).
+        let mut s = Session::new();
+        s.set_bubble(success("9"));
+        let t = s.on_event(Event::ClickBubble);
+        assert_eq!(t.insert, Some(FixedStr::from_ascii("9")));
+        insert_ok(&mut s, "9");
+        assert_eq!(s.buffer(), &['9']);
     }
 }

@@ -733,6 +733,27 @@ fn main() {
     ms(450);
     pass!(edit_text(edit) == "7/7=1-1=0", "continuation_follow_inserts", format!("text={:?}", edit_text(edit)));
 
+    // 15) 插入后退格再续算（v0.3.2 用户复现链路）：3*3= → 空格插入 9（屏幕 3*3=9）→
+    //     4 次退格删掉 *3=9（屏幕 3）→ 再敲 *3= → 气泡 9 → 空格插入（3*3=9）
+    begin_case(edit);
+    type_text("3*3=");
+    ms(250);
+    pass!(bubble_visible(), "repro_first_bubble", format!("text={:?}", edit_text(edit)));
+    send_vk(VK_SPACE.0);
+    ms(450);
+    pass!(edit_text(edit) == "3*3=9", "repro_first_inserts", format!("text={:?}", edit_text(edit)));
+    for _ in 0..4 {
+        send_vk(VK_BACK.0);
+        ms(60);
+    }
+    pass!(edit_text(edit) == "3", "repro_backspace_leaves_3", format!("text={:?}", edit_text(edit)));
+    type_text("*3=");
+    ms(250);
+    pass!(bubble_visible(), "repro_backspace_then_equals_bubbles", format!("text={:?}", edit_text(edit)));
+    send_vk(VK_SPACE.0);
+    ms(450);
+    pass!(edit_text(edit) == "3*3=9", "repro_backspace_then_equals_inserts", format!("text={:?}", edit_text(edit)));
+
     // 粘贴用例覆盖了剪贴板：按需恢复哨兵，供结尾的剪贴板恢复断言使用
     if clipboard_files_test {
         clipboard_set_files(&[CLIP_TEST_FILE]);

@@ -318,17 +318,22 @@ unsafe extern "system" fn host_wndproc(
                 let fg = GetForegroundWindow();
                 if fg == a.last_foreground || a.last_foreground.0.is_null() {
                     let text = r.as_str().to_string();
-                    // Seed the tracking buffer with the inserted text only when
-                    // it really reached the target window, so continued typing
-                    // continues the calculation (insert `1` after `7/7=`, then
-                    // `-1=` -> `0`). `insert_text` reports both the SendInput
-                    // path and the clipboard fallback; if it fails (or the
-                    // foreground changed above and we never inserted), the
-                    // buffer stays empty because `activate` already cleared it:
-                    // no phantom continuation when nothing is on screen.
+                    // On success, seed the tracking buffer so it mirrors the
+                    // screen text: `prefix + '=' + inserted result` (e.g.
+                    // `7/7=1`), letting backspace keep it in sync with what is
+                    // on screen (the prefix snapshot is armed in `activate`).
+                    // `insert_text` reports both the SendInput path and the
+                    // clipboard fallback; if it fails (or the foreground
+                    // changed above and we never inserted), `abort_insert`
+                    // clears the armed prefix: no phantom continuation when
+                    // nothing is on screen.
                     if win::insert::insert_text(a, &text) {
                         a.session.seed_buffer(&text);
+                    } else {
+                        a.session.abort_insert();
                     }
+                } else {
+                    a.session.abort_insert();
                 }
             }
             LRESULT(0)
