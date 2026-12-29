@@ -1,6 +1,6 @@
 [package]
 name = "equalcalc"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 description = "Windows 全局算式气泡工具（纯 Rust + Win32 原生）"
 license = "MIT"

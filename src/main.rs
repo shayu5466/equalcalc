@@ -49,6 +49,10 @@ pub struct AppState {
     pub session: Session,
     pub bubble: Bubble,
     pub enabled: bool,
+    /// Accept injected keyboard/mouse events (remote desktop / cloud PC / KVM /
+    /// on-screen keyboard etc. often mark their synthetic input with
+    /// `LLKHF_INJECTED`). Own injections are still filtered out via
+    /// `INJECT_MAGIC`, `VK_PACKET` and the `injecting` guard.
     pub allow_injected: bool,
     pub injecting: bool,
     pub swallow_space_up: bool,
@@ -75,7 +79,7 @@ impl AppState {
             session: Session::new(),
             bubble: Bubble::new(),
             enabled: true,
-            allow_injected: false,
+            allow_injected: true,
             injecting: false,
             swallow_space_up: false,
             kbd_hook: None,
@@ -411,9 +415,9 @@ fn main() {
         }
     }
 
-    // 参数解析：--demo[=success|error|long] 仅开发调试；--allow-injected 仅自动化冒烟测试
+    // 参数解析：--demo[=success|error|long] 仅开发调试；--allow-injected 兼容保留（默认已允许注入输入）
     let mut demo: Option<String> = None;
-    let mut allow_injected = false;
+    let mut allow_injected = true;
     for arg in std::env::args().skip(1) {
         if arg == "--allow-injected" {
             allow_injected = true;
